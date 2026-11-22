@@ -1,11 +1,9 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
 import type { Route } from '../routes.ts';
 import { CadBackdrop } from './CadBackdrop.tsx';
@@ -70,7 +68,7 @@ export function Landing(props: { onNavigate: (route: Route) => void }) {
 
       <footer className="lp-footer">
         <span>EPSG:7801 · BGS2005 / CCS2005</span>
-        <span>Open source · AGPL-3.0</span>
+        <span>© 2026 Geosoftware Ltd.</span>
       </footer>
     </div>
   );

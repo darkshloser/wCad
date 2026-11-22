@@ -76,7 +76,7 @@ Tiled backdrop layer (`renderMode: 'hybrid'`) carrying the millions of objects, 
 
 #### Pages
 
-`/` is the public landing page, `/register` the registration page and `/app` the CAD application. Authentication isn't built yet: **Sign in** goes straight to `/app`, and the registration form only checks its input.
+`/` is the public landing page, `/register` the registration page and `/app` the application (sign-in required). See the next section.
 
 #### Toolbar actions
 
@@ -100,6 +100,43 @@ While drawing, the cursor snaps within 10 px to Endpoint, Midpoint, Centre, Inte
 While an object is being drawn it uses one shared in-progress style in every tool: the placed part solid, the rubber band to the cursor dashed, square vertices and a crosshair cursor, white-grey on the dark background and dark grey on the light one — see [knowledge/drawing-style-spec.md](knowledge/drawing-style-spec.md).
 
 The wheel zooms in every tool. Select is **read-only**: there is no Modify or Translate interaction on the map. The properties panel opens only from right-click → Properties. Only working-set objects (drawn in the app) are selectable; imported backdrop objects become selectable in Phase 4.
+
+## Sign-in, projects and rights
+
+Specified in [knowledge/access-control-spec.md](knowledge/access-control-spec.md).
+
+- **Sign-in** is handled by **Keycloak** (OpenID Connect with PKCE). `/app` without a session goes to the Keycloak sign-in page and back. wCAD never stores passwords.
+- **Register** on `/register`: the API creates the account in Keycloak and records the privacy consent; you then sign in with your email filled in.
+- **Projects**: after sign-in you pick a project or create one (you become its **Owner**). Drawings are saved on the server through the API, so they survive a reload.
+- **Roles**: Owner, Editor, Viewer, **Geometry viewer** (sees the drawing but never the attributes). Members can be people or Keycloak **groups**. A project always keeps at least one Owner. Project menu → **Members…** in the top bar.
+- **Enforcement** is in three layers: the screens hide what you can't do, the API and the tile service check the token and the permission on every request, and **PostgreSQL row-level security** refuses everything else. The API and the tile service connect as the restricted `wcad_app` role, which cannot even select the attribute column; attributes come only through a database function that checks the right and writes the read to the audit log.
+- **GDPR tools** (Owners): audit log, attribute search and erasure (including history), and for every user **Export my data** (account menu) and account erasure (`DELETE /me`).
+
+### Keycloak admin console
+
+| What | Where |
+|---|---|
+| Admin console | **http://localhost:8080/admin** — user `admin`, password `admin` (set `KEYCLOAK_ADMIN` / `KEYCLOAK_ADMIN_PASSWORD` in `.env` *before the first start* to change them) |
+| Realm | Pick **wcad** in the realm drop-down (top left). The `master` realm only holds the console administrator. |
+| Users | *Users*: create, disable, reset passwords, see sessions, add to groups. Development users: `owner@`, `editor@`, `viewer@`, `geometry@`, `admin@wcad.local`, password `wcad-dev-password`. |
+| System administrators | *Realm roles → wcad-admin → Users in role*. They see every project and manage members (no data rights by themselves). |
+| Groups | *Groups*: create groups and add people; in wCAD an Owner gives a group a role in a project. |
+| Password policy, lockout | *Realm settings → Authentication / Security defenses* (12+ characters; 5 failed attempts lock the account, increasing up to 15 minutes). |
+| Two-factor sign-in | *Authentication → Required actions → Configure OTP* (set "Default action" to require it for everyone). |
+| Active Directory / LDAP | *User federation → Add LDAP providers*. |
+| Your own account page | http://localhost:8080/realms/wcad/account (any user: password, sessions, 2FA). |
+
+The realm definition is `docker/keycloak/realm/wcad-realm.json`. It is imported only when Keycloak starts with an empty database; changes made in the console are kept across restarts. Keycloak keeps its data in its own database (`keycloak`) on the PostGIS server. `.\wcad.ps1 keycloak-reset` drops that database and re-imports the file (wCAD's projects are untouched).
+
+**Existing projects** created before sign-in existed (e.g. by `seed` or `import`) have no members, so only a system administrator sees them: sign in as `admin@wcad.local`, open the project, Members…, and add an Owner.
+
+### Production checklist
+
+- Change every secret in `.env` (`KEYCLOAK_ADMIN_PASSWORD`, `WCAD_API_CLIENT_SECRET`, `WCAD_APP_DB_PASSWORD`, `POSTGRES_PASSWORD`) and delete the development users and the `wcad-bench` client in Keycloak.
+- Run Keycloak in production mode (`start` instead of `start-dev`) with a real hostname (it already keeps its data in its own PostgreSQL database, `keycloak`); serve everything over **TLS** and update the client's redirect URIs and web origins to the real address.
+- Put a reverse proxy in front that serves the web app and forwards `/api`, `/tile-service` and `/idp` on the same origin, as the dev server does (`knowledge/access-control-spec.md` §6); set `TRUST_PROXY=1` on the API.
+- Encrypt the database disk and the backups; set `AUDIT_RETENTION_DAYS` to your retention policy.
+- Write the terms of use and privacy notice the registration page refers to, and bump `CONSENT_VERSION` in `apps/api/src/registration.ts` when they change.
 
 ## What Phase 3 delivers so far
 
@@ -400,3 +437,11 @@ The tests already caught two real things during Phase 1:
 - A partial `node_modules/` directory may be present in the repository root and cannot be removed on this filesystem. It is gitignored and excluded by `.dockerignore`, so Docker builds and container-based tooling ignore it entirely. Delete it on your own machine if you prefer.
 - `pnpm-lock.yaml` is generated on first install; commit it so `--frozen-lockfile` works in CI.
 - **Open formats only.** DXF and LandXML for CAD/survey, OGR-backed formats for GIS. DWG is out of scope by design — no proprietary SDK, no per-seat licence, nothing that complicates an on-premise install.
+
+## Licence
+
+Copyright (C) 2026 Geosoftware Ltd. **All rights reserved. Proprietary and confidential** — see
+[`LICENSE`](LICENSE). wCAD is offered as a hosted service; use of the service is governed by the
+Geosoftware Ltd. Terms of Service and Privacy Notice. Third-party components keep their own
+licences — see [`THIRD-PARTY-LICENSES.md`](THIRD-PARTY-LICENSES.md); AGPL/SSPL components must
+never be added.

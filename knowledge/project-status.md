@@ -3,7 +3,7 @@
 Read this at the start of a session to pick up where the last one stopped. Update it at the end of
 any session that changes status, decisions or open items.
 
-Last updated: 2026-11-19.
+Last updated: 2026-11-19 (authentication).
 
 ---
 
@@ -43,10 +43,13 @@ Last updated: 2026-11-19.
 
 ## Web client (apps/web) — current behaviour
 
-- **Pages:** `/` landing page, `/register` registration page, `/app` the CAD application
-  (`src/routes.ts`, `src/Root.tsx`, `src/landing/`). **No authentication yet:** Sign in goes
-  straight to `/app`; the register form only validates and stores nothing.
-
+- **Pages:** `/` landing, `/register` registration (creates the Keycloak account through the API),
+  `/app` the application behind Keycloak sign-in, then project picker → project.
+- **Authentication and rights:** see [access-control-spec.md](access-control-spec.md) (implemented
+  2026-11-19). Keycloak (`docker/keycloak/`), migration `002_access_control.sql` (users,
+  project_members, audit_log, RLS, attribute column hidden from `wcad_app`), `packages/access`,
+  real API in `apps/api`, private tiles, RemoteStore in the web app (drawings are saved on the
+  server now), members screen, read-only modes.
 - Toolbar: **Pan** (default), **Select**, Point, **Line**, Polyline, Polygon, Circle, Arc (3 pt).
 - Line tool: see [line-tool-spec.md](line-tool-spec.md) (implemented, awaiting review). AutoCAD-style
   chain; each segment is an independent 2-vertex `line` object. Rules in `src/map/lineChain.ts`.
@@ -67,13 +70,11 @@ Last updated: 2026-11-19.
 
 ## Known limitations
 
-- **No authentication or access control.** Anyone who can reach the server can open `/app` and
-  read any project's tiles. Agreed next step: authentication and project rights (Keycloak/OIDC,
-  owner/editor/viewer/geometry-viewer, attributes separable from geometry, enforcement in the
-  database, GDPR tooling) — plan proposed 2026-11-19; spec `knowledge/access-control-spec.md` to be
-  written and approved first.
-
-- Objects drawn in the app live only in browser memory (`MemoryStore`); a page reload loses them.
+- Authentication is new and **has not yet run end to end on a real stack**: the database rules,
+  API and tile access were tested against plain PostgreSQL in the sandbox (shim schema, no PostGIS);
+  the full run needs `.\wcad.ps1 up`, `.\wcad.ps1 test-integration` and `.\wcad.ps1 e2e`.
+- Projects created before authentication (seed/import) have no members; a `wcad-admin` user must
+  add an Owner. `import`/`seed` do not assign an owner yet.
 - Only drawn (working-set) objects are selectable; imported backdrop objects need Phase 4.
 - The browser e2e specs (`apps/web/e2e/tools.spec.ts`) have not been run as a suite yet (the
   snapping flows were verified by hand in the built-in browser against the running stack):
@@ -84,6 +85,23 @@ Last updated: 2026-11-19.
   `git rm -r -q --cached .pnpm-store`.
 
 ## Recent session log
+
+- 2026-11-20: Fixed the grey "ghost line" under drawn arcs. The Arc tool stored only its two
+  endpoints as the path (the Circle tool stored one point), so tiles drew the chord. The store now
+  tessellates circles and arcs from `params` (`displayCoords`, tolerance 0.01 = importer).
+  Migration 003 repairs existing drawn curves; run `flush-tiles` once. Tiles now use
+  `private, no-cache` + ETag, so reloads never show stale shapes (was `max-age=300`).
+  Added `knowledge/system-architecture.md`.
+
+- 2026-11-19: Browser now reaches the API and tiles same-origin through the Vite proxy
+  (`/api` → api:3000, `/tile-service` → tiles:3001) after /register failed with "Can't reach the
+  wCAD server" on cross-port calls. API rate limits use the last X-Forwarded-For hop when
+  `TRUST_PROXY=1`. Production needs the same paths on its reverse proxy. Fixed "Sign-in response
+  did not match the request" (StrictMode ran the callback twice; it is now idempotent).
+  Registration requires first and family name (Keycloak otherwise asks for it at first sign-in).
+  The OIDC token call also goes same-origin (`/idp` → keycloak:8080, `VITE_OIDC_TOKEN_URL`);
+  sign-in/out redirects still go to Keycloak directly. Removed the `keycloak-db-init` container
+  (`up` hung on it); the PostGIS health check now creates the `keycloak` database.
 
 - 2026-11-02: Select read-only + highlight; drag-rectangle selection (window/crossing);
   Shift/Ctrl; Pan tool; right-click object menu in every tool; view menu with saved settings;
@@ -104,3 +122,13 @@ Last updated: 2026-11-19.
   Circle and Arc, replacing OpenLayers' default sketch style and the old gold dashed sketch.
 - 2026-11-19: Landing page (dark, CAD/GIS motifs) and separate Register page; the CAD app moved to
   `/app` and is loaded lazily. E2E specs now open `/app`; new `e2e/landing.spec.ts`.
+- 2026-11-19: Authentication and project rights (access-control spec, all 8 plan steps): Keycloak,
+  RLS + attribute column protection, API (projects, members, objects, registration, GDPR), private
+  tiles, sign-in/picker/members UI. 41 database-level authz tests + 130 web unit tests pass in the
+  sandbox; PostGIS integration and e2e still to run on the user's machine.
+- 2026-11-19: Licence changed from AGPL-3.0 to **proprietary, all rights reserved, Geosoftware Ltd.**
+  (product owner's decision: hosted SaaS, free now, paid subscription later; code never shared, so
+  the switch is clean). New `LICENSE`, headers in all source files, `"license": "UNLICENSED"` in
+  every package, landing footer "© 2026 Geosoftware Ltd.", THIRD-PARTY-LICENSES.md reworded (no
+  AGPL/SSPL ever). Still needed (lawyer): Terms of Service, Privacy Notice, IP assignment to the
+  company, and a third-party notices page for browser-shipped libraries.

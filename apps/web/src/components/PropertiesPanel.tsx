@@ -1,11 +1,9 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
 import { useEffect, useState } from 'react';
 import type { ElementRecord } from '@wcad/store-contract';
@@ -21,7 +19,13 @@ export function PropertiesPanel(props: {
   axisLabels: readonly [string, string, string];
   onClose: () => void;
   onSaveMetadata: (id: string, metadata: Record<string, unknown>) => Promise<void>;
+  /** False for a Geometry viewer: attributes are neither fetched nor shown. */
+  attributesVisible?: boolean;
+  /** False for read-only roles. */
+  editable?: boolean;
 }) {
+  const attributesVisible = props.attributesVisible ?? true;
+  const editable = props.editable ?? true;
   const { element, axisLabels } = props;
   const [text, setText] = useState('{}');
   const [error, setError] = useState<string | null>(null);
@@ -98,12 +102,20 @@ export function PropertiesPanel(props: {
         {element.coords.length > 20 && <div>… {element.coords.length - 20} more</div>}
       </div>
 
-      <h3>Metadata (JSON)</h3>
-      <textarea value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} rows={12} />
-      {error && <p className="error">{error}</p>}
-      <button className="primary" onClick={save}>
-        Save metadata
-      </button>
+      <h3>Attributes (JSON)</h3>
+      {attributesVisible ? (
+        <>
+          <textarea value={text} readOnly={!editable} onChange={(e) => setText(e.target.value)} spellCheck={false} rows={12} />
+          {error && <p className="error">{error}</p>}
+          {editable && (
+            <button className="primary" onClick={save}>
+              Save attributes
+            </button>
+          )}
+        </>
+      ) : (
+        <p className="muted-note">Your role (Geometry viewer) does not include access to attributes.</p>
+      )}
     </aside>
   );
 }

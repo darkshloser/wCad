@@ -1,11 +1,9 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
 import { type FormEvent, type ReactNode, useState } from 'react';
 import type { Route } from '../routes.ts';
@@ -18,18 +16,24 @@ import {
   isValid,
   validateRegistration,
 } from './registerForm.ts';
+import { ApiError, register } from '../auth/api.ts';
 import './landing.css';
+
+const API_URL = (import.meta.env['VITE_API_URL'] as string | undefined) ?? '/api';
 
 const EMPTY: RegistrationInput = { name: '', email: '', organisation: '', password: '', confirm: '', consent: false };
 
 /**
- * Registration page — design and client-side checks only. Nothing entered is stored or sent
- * anywhere; account creation arrives with authentication.
+ * Registration (access-control spec §1). The API creates the account in Keycloak and records the
+ * consent; wCAD itself never stores the password. Afterwards the user signs in on Keycloak with
+ * their email filled in.
  */
-export function Register(props: { onNavigate: (route: Route) => void }) {
+export function Register(props: { onNavigate: (route: Route) => void; onRegistered: (email: string) => void }) {
   const [form, setForm] = useState<RegistrationInput>(EMPTY);
   const [errors, setErrors] = useState<RegistrationErrors>({});
   const [submitted, setSubmitted] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [serverError, setServerError] = useState<string | null>(null);
 
   const set = <K extends keyof RegistrationInput>(key: K, value: RegistrationInput[K]) => {
     const next = { ...form, [key]: value };
@@ -44,8 +48,18 @@ export function Register(props: { onNavigate: (route: Route) => void }) {
     const found = validateRegistration(form);
     setErrors(found);
     if (!isValid(found)) return;
-    // Preview: no account is created. The password is dropped with the component's state.
-    props.onNavigate('app');
+    setSending(true);
+    setServerError(null);
+    void register(API_URL, { ...form })
+      .then(() => props.onRegistered(form.email.trim()))
+      .catch((err: unknown) => {
+        setSending(false);
+        if (err instanceof ApiError && err.field && err.field in EMPTY) {
+          setErrors({ [err.field]: err.message } as RegistrationErrors);
+        } else {
+          setServerError(err instanceof Error ? err.message : 'Registration failed. Try again.');
+        }
+      });
   };
 
   return (
@@ -93,8 +107,13 @@ export function Register(props: { onNavigate: (route: Route) => void }) {
           </label>
           {errors.consent && <p className="lp-error">{errors.consent}</p>}
 
-          <button type="submit" className="lp-btn lp-btn--primary lp-btn--block">
-            Create account
+          {serverError && (
+            <p className="lp-error" role="alert">
+              {serverError}
+            </p>
+          )}
+          <button type="submit" className="lp-btn lp-btn--primary lp-btn--block" disabled={sending}>
+            {sending ? 'Creating account…' : 'Create account'}
           </button>
 
           <p className="lp-card-foot">
@@ -103,7 +122,7 @@ export function Register(props: { onNavigate: (route: Route) => void }) {
               Sign in
             </button>
           </p>
-          <p className="lp-preview-note">Preview: accounts aren't stored yet.</p>
+          <p className="lp-preview-note">Your password goes straight to the sign-in service. wCAD never stores it.</p>
         </form>
       </main>
     </div>

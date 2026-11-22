@@ -1,7 +1,6 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
-
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 // Tests for knowledge/snapping-spec.md v2, section by section.
 
 import { describe, expect, it } from 'vitest';

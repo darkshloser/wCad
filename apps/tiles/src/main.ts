@@ -1,19 +1,21 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import { createServer, type ServerResponse } from 'node:http';
 import Redis from 'ioredis';
 import { Pool } from 'pg';
-import { PostgresStore } from '@wcad/store-postgis';
+import { PostgresStore, fallbackExtentFromEnv } from '@wcad/store-postgis';
+import { type UserContext, createTokenVerifier, userScopedPool } from '@wcad/access';
 import { type TileScheme, isInPyramid, tileKey } from '@wcad/tiling';
 import { TileCache } from './cache.ts';
 import { ProjectRegistry } from './projects.ts';
+import { TileAccess, TileAccessError } from './access.ts';
 import { FilesystemTier, ValkeyTier } from './tiers.ts';
 
 /**
@@ -24,6 +26,11 @@ import { FilesystemTier, ValkeyTier } from './tiers.ts';
  *
  * The tile scheme for each project is derived from that project's stored extent, not from
  * configuration — see `projects.ts` for why.
+ *
+ * Access (knowledge/access-control-spec.md §4): every tile request needs a valid Keycloak token
+ * and "See geometry" in the project. The service connects as the restricted wcad_app role and
+ * generates tiles AS the requesting user, so row-level security applies to tile queries too.
+ * Tiles carry geometry and style ids only — never attributes.
  */
 
 const PORT = Number(process.env['PORT'] ?? 3001);
@@ -31,15 +38,27 @@ const DATABASE_URL = process.env['DATABASE_URL_REPLICA'] ?? process.env['DATABAS
 const VALKEY_URL = process.env['VALKEY_URL'] ?? 'redis://valkey:6379';
 const TILE_CACHE_PATH = process.env['TILE_CACHE_PATH'] ?? '/var/lib/wcad/objects/tiles';
 
-/** Only used for projects that contain no geometry yet and therefore have no extent. */
-const FALLBACK_EXTENT: [number, number, number, number] = [
-  Number(process.env['PROJECT_MIN_X'] ?? 490_000),
-  Number(process.env['PROJECT_MIN_Y'] ?? 4_640_000),
-  Number(process.env['PROJECT_MAX_X'] ?? 510_000),
-  Number(process.env['PROJECT_MAX_Y'] ?? 4_660_000),
-];
+/** Only used for projects that contain no geometry yet; shared with the API (same scheme). */
+const FALLBACK_EXTENT = fallbackExtentFromEnv(process.env);
+const WEB_ORIGIN = process.env['WEB_ORIGIN'] ?? process.env['CORS_ORIGIN'] ?? 'http://localhost:5173';
 
 const pool = new Pool({ connectionString: DATABASE_URL, max: 10 });
+const access = new TileAccess(
+  pool,
+  createTokenVerifier({
+    issuer: process.env['OIDC_ISSUER'] ?? '',
+    jwksUrl: process.env['OIDC_JWKS_URL'] ?? '',
+    audience: process.env['OIDC_AUDIENCE'] ?? 'wcad-api',
+  }),
+);
+
+/** The user a tile is being generated for; read by the cache's generate() below. */
+const requestUser = new AsyncLocalStorage<UserContext>();
+const db = () => {
+  const ctx = requestUser.getStore();
+  if (!ctx) throw new Error('Tile generation outside a request');
+  return userScopedPool(pool, ctx);
+};
 const valkey = new Redis(VALKEY_URL, { lazyConnect: true, maxRetriesPerRequest: 1 });
 const registry = new ProjectRegistry(pool, FALLBACK_EXTENT);
 
@@ -47,10 +66,11 @@ const cache = new TileCache(new ValkeyTier(valkey), new FilesystemTier(TILE_CACH
   async generate(key) {
     const parsed = parseKey(key);
     if (!parsed) return new Uint8Array(0);
-    const project = await registry.get(parsed.projectId);
+    const scoped = db();
+    const project = await registry.get(parsed.projectId, scoped);
     if (!project) return new Uint8Array(0);
 
-    const store = new PostgresStore(pool, project.scheme, project.info.srid);
+    const store = new PostgresStore(scoped, project.scheme, project.info.srid);
     return store.renderTile(
       parsed.projectId,
       parsed.tile,
@@ -65,10 +85,15 @@ const server = createServer(async (req, res) => {
   const started = performance.now();
   const url = new URL(req.url ?? '/', 'http://localhost');
 
-  // CORS: the Vite dev server runs on a different port from the tile service.
-  res.setHeader('access-control-allow-origin', process.env['CORS_ORIGIN'] ?? '*');
+  // CORS: only the wCAD web app, which sends the user's token in the Authorization header.
+  res.setHeader('access-control-allow-origin', WEB_ORIGIN);
+  res.setHeader('vary', 'origin');
   if (req.method === 'OPTIONS') {
-    res.writeHead(204);
+    res.writeHead(204, {
+      'access-control-allow-methods': 'GET, OPTIONS',
+      'access-control-allow-headers': 'authorization',
+      'access-control-max-age': '600',
+    });
     return res.end();
   }
 
@@ -85,13 +110,8 @@ const server = createServer(async (req, res) => {
       });
     }
 
-    /**
-     * Project discovery. The client reads its project id, CRS and extent from here and builds
-     * an identical tile grid, rather than hardcoding values that would silently drift.
-     */
-    if (url.pathname === '/projects') {
-      return json(res, 200, { projects: await registry.list() });
-    }
+    // Project discovery moved to the API (GET /projects, GET /projects/:id), which lists only
+    // the projects the signed-in user may see.
 
     if (url.pathname === '/admin/refresh') {
       registry.invalidate();
@@ -105,8 +125,13 @@ const server = createServer(async (req, res) => {
     const tile = { z: Number(match[2]), x: Number(match[3]), y: Number(match[4]) };
     const layerIds = url.searchParams.get('layers')?.split(',').filter(Boolean);
 
-    const project = await registry.get(projectId);
-    if (!project) return json(res, 404, { error: `Unknown project ${projectId}` });
+    if (!/^\d{1,18}$/.test(projectId)) return json(res, 404, { error: 'Project not found.' });
+    const user = await access.authenticate(req.headers['authorization']);
+    await access.requireGeometry(user, projectId);
+
+    return await requestUser.run(user, async () => {
+    const project = await registry.get(projectId, db());
+    if (!project) return json(res, 404, { error: 'Project not found.' });
 
     // A tile outside the pyramid does not exist; asking for one is a client mistake, not a
     // server failure. Answer 404 with a reason instead of letting tileBBox throw into a 500 and a
@@ -128,17 +153,28 @@ const server = createServer(async (req, res) => {
     const wasHit = cache.stats.hotHits + cache.stats.coldHits > before;
     const elapsed = performance.now() - started;
 
+    // Private: a tile is only for users with access to the project. Never cache in shared proxies.
+    // no-cache + ETag: the browser keeps the tile but asks every time, and gets a 304 when nothing
+    // changed. A max-age let a reload show a deleted or moved object for minutes after an edit.
+    const etag = `"${createHash('sha1').update(body).digest('base64url')}"`;
+    const cacheHeaders = { 'cache-control': 'private, no-cache', etag };
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, cacheHeaders);
+      return res.end();
+    }
     res.writeHead(200, {
       'content-type': 'application/vnd.mapbox-vector-tile',
       'content-length': String(body.length),
-      'cache-control': 'public, max-age=3600',
+      ...cacheHeaders,
       // Read by the benchmark harness so cache behaviour is measurable from outside.
       'x-tile-ms': elapsed.toFixed(2),
       'x-tile-cache': wasHit ? 'hit' : 'miss',
       'x-tile-bytes': String(body.length),
     });
     res.end(Buffer.from(body));
+    });
   } catch (err) {
+    if (err instanceof TileAccessError) return json(res, err.status, { error: err.message });
     console.error('[tiles] request failed', err);
     json(res, 500, { error: 'Tile generation failed', detail: (err as Error).message });
   }
@@ -152,7 +188,7 @@ async function drainDirty(projectId: string, srid: number, scheme: TileScheme): 
   if (Date.now() - last < 250) return;
   dirtyDrainedAt.set(projectId, Date.now());
 
-  const store = new PostgresStore(pool, scheme, srid);
+  const store = new PostgresStore(db(), scheme, srid);
   const tiles = await store.takeDirtyTiles(projectId, 2000);
   if (tiles.length === 0) return;
   await cache.invalidateMany(tiles.map((t) => tileKey(projectId, t)));

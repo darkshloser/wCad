@@ -1,14 +1,12 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
-import { LOD_TOLERANCES, simplify } from '@wcad/geo-core';
-import type { BBox, Coord2, ElementKind } from '@wcad/geo-core';
+import { LOD_TOLERANCES, simplify, tessellate } from '@wcad/geo-core';
+import type { Arc, BBox, Coord2, ElementKind } from '@wcad/geo-core';
 import type { WkbGeometry, WkbGeometryType } from './wkb.ts';
 
 /**
@@ -40,6 +38,45 @@ export function wkbTypeForKind(kind: ElementKind, vertexCount: number): WkbGeome
     case 'polyline':
       return vertexCount < 2 ? 'Point' : 'LineString';
   }
+}
+
+/**
+ * Sagitta tolerance (CRS units) of the stored display path of circles and arcs. Must match
+ * DEFAULT_SAGITTA_TOLERANCE in apps/workers/wcad_workers/entities.py, so drawn and imported
+ * curves are stored alike.
+ */
+export const CURVE_STORAGE_TOLERANCE = 0.01;
+
+/** The canonical circle/arc in `params`, or null when they are missing or malformed. */
+export function curveFromParams(kind: ElementKind, params?: Readonly<Record<string, number>> | null): Arc | null {
+  if ((kind !== 'circle' && kind !== 'arc') || !params) return null;
+  const n = (k: string) => (typeof params[k] === 'number' && Number.isFinite(params[k]) ? params[k] : undefined);
+  const cx = n('cx');
+  const cy = n('cy');
+  const r = n('r');
+  if (cx === undefined || cy === undefined || r === undefined || !(r > 0)) return null;
+  if (kind === 'circle') return { center: [cx, cy], radius: r, startAngle: 0, endAngle: 0, ccw: true };
+  const start = n('startAngle');
+  const end = n('endAngle');
+  if (start === undefined || end === undefined) return null;
+  return { center: [cx, cy], radius: r, startAngle: start, endAngle: end, ccw: params['ccw'] !== 0 };
+}
+
+/**
+ * The path stored in `geom` and the LOD columns — what tiles draw.
+ *
+ * Circles and arcs are stored as their tessellated path, derived here from the canonical `params`
+ * (principle P1), whatever coordinates the client sent. The drawing tools send only the endpoints
+ * (an arc) or one point on the circle; storing those as the path made the backdrop draw a straight
+ * chord between the arc's ends beneath the real arc — a grey "ghost line" nobody drew.
+ */
+export function displayCoords(
+  kind: ElementKind,
+  coords: ReadonlyArray<readonly number[]>,
+  params?: Readonly<Record<string, number>> | null,
+): ReadonlyArray<readonly number[]> {
+  const curve = curveFromParams(kind, params);
+  return curve ? tessellate(curve, CURVE_STORAGE_TOLERANCE) : coords;
 }
 
 export function toWkbGeometry(

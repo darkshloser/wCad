@@ -23,7 +23,17 @@ services:
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wcad} -d ${POSTGRES_DB:-wcad}"]
+      # Healthy = accepting connections AND Keycloak's own database ("keycloak") exists; it is
+      # created here when missing (first start, or after `wcad.ps1 keycloak-reset`). A separate
+      # database, not schema: identity data stays apart from drawing data but shares the server
+      # and its backups. init.sql can't do this (it runs only on an empty data directory), and a
+      # one-shot init container proved fragile (`up` could hang waiting for it).
+      test:
+        - CMD-SHELL
+        - >-
+          pg_isready -U ${POSTGRES_USER:-wcad} -d ${POSTGRES_DB:-wcad} &&
+          { psql -U ${POSTGRES_USER:-wcad} -d ${POSTGRES_DB:-wcad} -tAc "SELECT 1 FROM pg_database WHERE datname = 'keycloak'" | grep -q 1 ||
+          psql -U ${POSTGRES_USER:-wcad} -d ${POSTGRES_DB:-wcad} -qc "CREATE DATABASE keycloak"; }
       interval: 5s
       timeout: 5s
       retries: 20
@@ -53,6 +63,45 @@ services:
   # become necessary (horizontally scaling the tile cold cache), add SeaweedFS (Apache-2.0)
   # as an ObjectStore adapter rather than reintroducing MinIO.
 
+  # Identity provider (knowledge/access-control-spec.md §1), development mode, storing its data in
+  # the "keycloak" database above. The wCAD realm is imported on first start from
+  # docker/keycloak/realm. Admin console: http://localhost:8080/admin (see README).
+  #
+  # KC_HOSTNAME pins the issuer to the URL the BROWSER uses, so tokens validate the same way in
+  # the API (which fetches keys over the internal network via the backchannel).
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0.7
+    command: ["start-dev", "--import-realm"]
+    depends_on:
+      postgis:
+        condition: service_healthy  # includes "the keycloak database exists" (see postgis)
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgis:5432/keycloak
+      KC_DB_USERNAME: ${POSTGRES_USER:-wcad}
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD:-wcad_dev_password}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      KC_HOSTNAME: http://localhost:${KEYCLOAK_PORT:-8080}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HTTP_ENABLED: "true"
+      KC_HEALTH_ENABLED: "true"
+      # Substituted into the realm import (client secret of the API's service account).
+      WCAD_API_CLIENT_SECRET: ${WCAD_API_CLIENT_SECRET:-wcad-api-dev-secret}
+      # Development only: the tile benchmark's service account (tools/bench/benchAuth.ts).
+      WCAD_BENCH_CLIENT_SECRET: ${WCAD_BENCH_CLIENT_SECRET:-wcad-bench-dev-secret}
+    ports:
+      - "${KEYCLOAK_PORT:-8080}:8080"
+    volumes:
+      - ./docker/keycloak/realm:/opt/keycloak/data/import:ro
+    healthcheck:
+      # The image has no curl: speak HTTP over bash's /dev/tcp to the management port.
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
   web:
     build:
       context: .
@@ -64,8 +113,16 @@ services:
       - .:/app
       - web_node_modules:/app/node_modules
     environment:
-      VITE_API_URL: http://localhost:${API_PORT:-3000}
-      VITE_TILE_SERVICE_URL: http://localhost:${TILES_PORT:-3001}
+      # Same-origin: the dev server forwards /api and /tile-service (apps/web/vite.config.ts).
+      VITE_API_URL: /api
+      VITE_TILE_SERVICE_URL: /tile-service
+      API_PROXY_TARGET: http://api:3000
+      TILES_PROXY_TARGET: http://tiles:3001
+      # The token call goes through /idp too; sign-in pages stay on Keycloak (VITE_OIDC_AUTHORITY).
+      VITE_OIDC_TOKEN_URL: /idp/realms/wcad/protocol/openid-connect/token
+      IDP_PROXY_TARGET: http://keycloak:8080
+      VITE_OIDC_AUTHORITY: http://localhost:${KEYCLOAK_PORT:-8080}/realms/wcad
+      VITE_OIDC_CLIENT_ID: wcad-web
     command: pnpm --filter @wcad/web dev
 
   api:
@@ -86,9 +143,21 @@ services:
       - objectstore:/var/lib/wcad/objects
     environment:
       OBJECT_STORE_PATH: /var/lib/wcad/objects
-      DATABASE_URL: postgres://${POSTGRES_USER:-wcad}:${POSTGRES_PASSWORD:-wcad_dev_password}@postgis:5432/${POSTGRES_DB:-wcad}
+      # The restricted role: row-level security applies to it (access-control spec §4).
+      DATABASE_URL: postgres://wcad_app:${WCAD_APP_DB_PASSWORD:-wcad_app_dev_password}@postgis:5432/${POSTGRES_DB:-wcad}
       VALKEY_URL: redis://valkey:6379
       PORT: 3000
+      WEB_ORIGIN: http://localhost:${WEB_PORT:-5173}
+      # Browsers reach the API through the web server's /api proxy (rate limits use X-Forwarded-For).
+      TRUST_PROXY: "1"
+      OIDC_ISSUER: http://localhost:${KEYCLOAK_PORT:-8080}/realms/wcad
+      OIDC_JWKS_URL: http://keycloak:8080/realms/wcad/protocol/openid-connect/certs
+      OIDC_AUDIENCE: wcad-api
+      KEYCLOAK_URL: http://keycloak:8080
+      KEYCLOAK_REALM: wcad
+      KEYCLOAK_CLIENT_ID: wcad-api
+      KEYCLOAK_CLIENT_SECRET: ${WCAD_API_CLIENT_SECRET:-wcad-api-dev-secret}
+      AUDIT_RETENTION_DAYS: ${AUDIT_RETENTION_DAYS:-365}
 
   # Deployed separately from the API so heavy read traffic cannot starve edit traffic, and so
   # it can be scaled by replica count alone. Reads from a replica when one is configured.
@@ -109,9 +178,13 @@ services:
       - tiles_node_modules:/app/node_modules
       - objectstore:/var/lib/wcad/objects
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-wcad}:${POSTGRES_PASSWORD:-wcad_dev_password}@postgis:5432/${POSTGRES_DB:-wcad}
+      DATABASE_URL: postgres://wcad_app:${WCAD_APP_DB_PASSWORD:-wcad_app_dev_password}@postgis:5432/${POSTGRES_DB:-wcad}
       VALKEY_URL: redis://valkey:6379
       TILE_CACHE_PATH: /var/lib/wcad/objects/tiles
+      WEB_ORIGIN: http://localhost:${WEB_PORT:-5173}
+      OIDC_ISSUER: http://localhost:${KEYCLOAK_PORT:-8080}/realms/wcad
+      OIDC_JWKS_URL: http://keycloak:8080/realms/wcad/protocol/openid-connect/certs
+      OIDC_AUDIENCE: wcad-api
       PROJECT_SRID: ${PROJECT_SRID:-32635}
       PORT: 3001
 
@@ -141,6 +214,8 @@ services:
       TILES_URL: http://tiles:3001
       WEB_URL: http://localhost:${WEB_PORT:-5173}
       PROJECT_SRID: ${PROJECT_SRID:-32635}
+      # Applied to the restricted wcad_app role by `python -m wcad_workers.migrate`.
+      WCAD_APP_DB_PASSWORD: ${WCAD_APP_DB_PASSWORD:-wcad_app_dev_password}
     command: ["python", "-m", "wcad_workers.main", "worker"]
 
   # One-shot test runner. The Docker socket is mounted because the integration suites use
@@ -162,6 +237,9 @@ services:
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-wcad}:${POSTGRES_PASSWORD:-wcad_dev_password}@postgis:5432/${POSTGRES_DB:-wcad}
       VALKEY_URL: redis://valkey:6379
+      # The tile benchmark signs in as its own service account (tools/bench/benchAuth.ts).
+      KEYCLOAK_URL: http://keycloak:8080
+      WCAD_BENCH_CLIENT_SECRET: ${WCAD_BENCH_CLIENT_SECRET:-wcad-bench-dev-secret}
       # Testcontainers publishes ports on the host, so reach them via the host gateway.
       TESTCONTAINERS_HOST_OVERRIDE: host.docker.internal
     extra_hosts:
@@ -176,13 +254,17 @@ services:
     depends_on:
       - web
       - tiles
+      - api
+      - keycloak
     volumes:
       - .:/app
       - e2e_node_modules:/app/node_modules
     environment:
-      WCAD_WEB_URL: http://web:5173
-      WCAD_TILES_URL: http://tiles:3001
-    command: sh -c "corepack enable && pnpm install && pnpm --filter @wcad/web exec playwright test"
+      # Sign-in redirects go to localhost URLs (they must match the Keycloak client), so inside this
+      # container localhost:5173/3000/3001/8080 are forwarded to the services by tools/e2e/forward.mjs.
+      WCAD_WEB_URL: http://localhost:5173
+      WCAD_TILES_URL: http://localhost:3001
+    command: sh -c "node tools/e2e/forward.mjs & corepack enable && pnpm install && pnpm --filter @wcad/web exec playwright test"
     profiles: ["tools"]
 
 volumes:

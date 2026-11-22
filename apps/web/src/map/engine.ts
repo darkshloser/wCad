@@ -1,11 +1,9 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
 import { Feature, Map as OlMap, View } from 'ol';
 import type { FeatureLike } from 'ol/Feature';
@@ -116,6 +114,8 @@ export type ContextMenuRequest =
 export interface BackdropConfig {
   readonly tileServiceUrl: string;
   readonly projectExtent: readonly [number, number, number, number];
+  /** The signed-in user's access token, sent with every tile request (access-control spec §4). */
+  readonly getToken?: () => Promise<string | null>;
 }
 
 // ------------------------------------------------------------------------------------ styles
@@ -242,6 +242,8 @@ export class CadEngine {
   #arcClicks: Coord3[] = [];
   /** Line tool chain (knowledge/line-tool-spec.md). */
   #lineChain: LineChain = EMPTY_CHAIN;
+  /** Viewer roles: no drawing, no deleting (the server refuses anyway; this avoids the attempt). */
+  #readOnly = false;
   /** The one in-progress style for every drawing tool (knowledge/drawing-style-spec.md). */
   #sketchStyles = new SketchStyles('dark');
   #sketchLayer!: VectorLayer<VectorSource<Feature>>;
@@ -309,6 +311,7 @@ export class CadEngine {
           scheme: this.#scheme,
           projectId: this.#projectId,
           tileServiceUrl: backdrop.tileServiceUrl,
+          ...(backdrop.getToken ? { getToken: backdrop.getToken } : {}),
           onTileLoad: (ms) => this.#perf.recordTileLoad(ms),
           onTileError: (e) => {
             // Every failure is logged in full, so "N tile errors" is never a dead end.
@@ -401,7 +404,14 @@ export class CadEngine {
     this.#basemap.setVisible(visible);
   }
 
+  /** Read-only roles (Viewer, Geometry viewer): drawing tools and deleting are unavailable. */
+  setReadOnly(readOnly: boolean): void {
+    this.#readOnly = readOnly;
+    if (readOnly && isDrawingTool(this.#tool)) this.setTool('pan');
+  }
+
   setTool(tool: ToolName): void {
+    if (this.#readOnly && isDrawingTool(tool)) tool = 'pan';
     this.#tool = tool;
     this.#resetArc();
     this.#lineChain = EMPTY_CHAIN;
@@ -508,6 +518,10 @@ export class CadEngine {
    */
   async deleteElements(ids: readonly string[]): Promise<number> {
     if (ids.length === 0) return 0;
+    if (this.#readOnly) {
+      this.#events.onStatus('Your role in this project is read-only.');
+      return 0;
+    }
     const records = await this.#store.getExact([...ids]);
     if (records.length === 0) return 0;
     const res = await this.#store.commit(

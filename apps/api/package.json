@@ -1,6 +1,7 @@
 {
   "name": "@wcad/api",
   "version": "0.1.0",
+  "license": "UNLICENSED",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,7 +10,14 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@wcad/access": "workspace:*",
     "@wcad/geo-core": "workspace:*",
-    "@wcad/store-contract": "workspace:*"
+    "@wcad/store-contract": "workspace:*",
+    "@wcad/store-postgis": "workspace:*",
+    "@wcad/tiling": "workspace:*",
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.11.10"
   }
 }

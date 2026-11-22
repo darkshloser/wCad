@@ -17,13 +17,11 @@ Rules this follows:
 """
 
 # wCAD — CAD/GIS Web Application
-# Copyright (C) 2026 Dobromir
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 #
-# This program is free software: you can redistribute it and/or modify it under
-# the terms of the GNU Affero General Public License as published by the Free
-# Software Foundation, either version 3 of the License, or (at your option) any
-# later version. See the LICENSE file at the root of this repository.
+# Proprietary and confidential. Unauthorized copying, use, modification or distribution
+# is prohibited. See the LICENSE file at the root of this repository.
 
 
 from __future__ import annotations
@@ -35,6 +33,7 @@ from pathlib import Path
 from typing import Optional
 
 import psycopg
+from psycopg import sql
 
 log = logging.getLogger(__name__)
 
@@ -114,6 +113,7 @@ def migrate(dsn: Optional[str] = None, directory: Optional[Path] = None) -> int:
 
         if not todo:
             log.info("schema up to date (%s applied)", len(applied_versions(conn)))
+            set_app_role_password(conn)
             return 0
 
         for path in todo:
@@ -126,9 +126,30 @@ def migrate(dsn: Optional[str] = None, directory: Optional[Path] = None) -> int:
                 return 1
 
         log.info("applied %s migration(s)", len(todo))
+        set_app_role_password(conn)
         return 0
     finally:
         conn.close()
+
+
+def set_app_role_password(conn: psycopg.Connection, password: Optional[str] = None) -> bool:
+    """
+    Sets the restricted `wcad_app` role's password from WCAD_APP_DB_PASSWORD.
+
+    Migration 002 creates the role with a development password so a fresh stack works out of the
+    box; any real installation sets its own through the environment, and this keeps it applied on
+    every `migrate` run. Does nothing when the variable is unset or the role does not exist yet.
+    """
+    pw = password if password is not None else os.environ.get("WCAD_APP_DB_PASSWORD")
+    if not pw:
+        return False
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM pg_roles WHERE rolname = 'wcad_app'")
+        if cur.fetchone() is None:
+            return False
+        cur.execute(sql.SQL("ALTER ROLE wcad_app PASSWORD {}").format(sql.Literal(pw)))
+    conn.commit()
+    return True
 
 
 def status(dsn: Optional[str] = None, directory: Optional[Path] = None) -> int:

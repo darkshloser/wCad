@@ -1,11 +1,9 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
 import VectorTileLayer from 'ol/layer/VectorTile';
 import VectorTileSource from 'ol/source/VectorTile';
@@ -38,6 +36,8 @@ export interface BackdropOptions {
   readonly layerIds?: readonly string[];
   onTileLoad?(ms: number): void;
   onTileError?(error: TileError): void;
+  /** Access token for the Authorization header; tiles are private (access-control spec §4). */
+  getToken?(): Promise<string | null>;
 }
 
 /** Why a tile failed: enough to diagnose it without opening DevTools. */
@@ -71,7 +71,8 @@ export function createBackdropLayer(opts: BackdropOptions): VectorTileLayer {
       // void. The work runs in a promise the loader starts.
       vt.setLoader((extent, _resolution, projection) => void (async () => {
         try {
-          const res = await fetch(url);
+          const token = opts.getToken ? await opts.getToken() : null;
+          const res = await fetch(url, token ? { headers: { authorization: `Bearer ${token}` } } : undefined);
           if (!res.ok) {
             opts.onTileError?.({ url, status: res.status, message: await errorMessage(res) });
             vt.onError();

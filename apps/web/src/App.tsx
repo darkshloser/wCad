@@ -1,11 +1,9 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -16,27 +14,25 @@ import {
   parseCoordinateInput,
   resolveInput,
 } from '@wcad/geo-core';
-import { MemoryStore } from '@wcad/store-contract';
-import type { ElementRecord, GeometryStore } from '@wcad/store-contract';
+import type { ElementRecord } from '@wcad/store-contract';
 import { CadEngine, type ContextMenuRequest, type ToolName } from './map/engine.ts';
 import { type ViewSettings, loadViewSettings, saveViewSettings } from './viewSettings.ts';
 import { loadSnapModes, saveSnapModes } from './snapSettings.ts';
 import type { SnapMode } from './map/snapping.ts';
-import { DEFAULT_TOOL } from './map/toolRules.ts';
+import { DEFAULT_TOOL, isDrawingTool } from './map/toolRules.ts';
 import type { PerfSnapshot } from './map/instrumentation.ts';
 import { Toolbar } from './components/Toolbar.tsx';
 import { PropertiesPanel } from './components/PropertiesPanel.tsx';
 import { CommandLine } from './components/CommandLine.tsx';
 import { StatusBar } from './components/StatusBar.tsx';
+import { TopBar } from './shell/TopBar.tsx';
+import { MembersPanel } from './shell/MembersPanel.tsx';
+import type { Api, Me, ProjectDetail } from './auth/api.ts';
+import type { AuthSession } from './auth/oidc.ts';
+import { RemoteStore } from './auth/RemoteStore.ts';
 
-/**
- * Tile service location. When it is not configured, or when it has no projects, the map runs
- * working-set only on the in-memory store — the app degrades to Phase 1 behaviour rather than
- * failing, which is also exactly how local-file mode will behave in Phase 6.
- */
+/** Tile service location; the backdrop is shown only when it is configured. */
 const TILE_SERVICE_URL = (import.meta.env['VITE_TILE_SERVICE_URL'] as string | undefined) ?? '';
-
-const LOCAL_PROJECT_ID = 'demo';
 
 /** localStorage, or undefined where merely touching it throws (some privacy modes). */
 function browserStorage(): Storage | undefined {
@@ -47,49 +43,36 @@ function browserStorage(): Storage | undefined {
   }
 }
 
-interface ProjectInfo {
-  id: string;
-  name: string;
-  crs: string;
-  extent: [number, number, number, number];
-  elementCount: number;
+export interface AppProps {
+  readonly project: ProjectDetail;
+  readonly api: Api;
+  readonly session: AuthSession;
+  readonly me: Me;
+  readonly onSwitchProject: () => void;
 }
 
 /**
- * Project discovery.
+ * The CAD application for one project.
  *
- * The project id, CRS and extent all come from the tile service, so the client builds a tile
- * grid identical to the server's. Hardcoding them on both sides is the classic way to end up
- * requesting tiles that do not exist while everything looks correctly configured.
+ * Objects are read and written through the API (RemoteStore), so every operation is checked
+ * against the user's rights by the API and the database (knowledge/access-control-spec.md). The
+ * screen mirrors those rights — read-only roles get no drawing tools, a Geometry viewer sees no
+ * attributes — but that is convenience; the server is the enforcement.
  */
-async function discoverProject(signal: AbortSignal): Promise<ProjectInfo | null> {
-  if (!TILE_SERVICE_URL) return null;
-  const wanted = new URLSearchParams(window.location.search).get('project');
-  try {
-    const res = await fetch(`${TILE_SERVICE_URL}/projects`, { signal });
-    if (!res.ok) return null;
-    const { projects } = (await res.json()) as { projects: ProjectInfo[] };
-    if (projects.length === 0) return null;
-    return projects.find((p) => p.id === wanted) ?? projects[0]!;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Phase 1 demo shell.
- *
- * It runs entirely on the in-memory reference store, which is the point: the UI talks to the
- * GeometryStore contract, so swapping in the PostGIS-backed remote store (Phase 2) or the
- * SQLite-WASM local store (Phase 6) changes one line here and nothing else.
- */
-export function App() {
+export function App({ project, api, session, me, onSwitchProject }: AppProps) {
   const mapRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<CadEngine | null>(null);
-  const storeRef = useRef<GeometryStore | null>(null);
+  const storeRef = useRef<RemoteStore | null>(null);
+  const perms = project.permissions;
+  const canEdit = perms.includes('edit');
+  const canSeeAttributes = perms.includes('view_attributes');
+  const canManage = perms.includes('manage');
+  const canSeeGeometry = perms.includes('view_geometry');
+  const [membersOpen, setMembersOpen] = useState(false);
   const propertiesRequest = useRef<string | null>(null);
 
-  const [crs, setCrs] = useState('EPSG:32635');
+  // A project has exactly one CRS; data is never implicitly reprojected (architecture doc §9).
+  const crs = project.crs;
   const [tool, setTool] = useState<ToolName>(DEFAULT_TOOL);
   const [cursor, setCursor] = useState<Coord3>([0, 0, 0]);
   const [status, setStatus] = useState('Ready.');
@@ -112,82 +95,66 @@ export function App() {
   const [count, setCount] = useState(0);
   const [lastPoint, setLastPoint] = useState<Coord3 | null>(null);
   const [perf, setPerf] = useState<PerfSnapshot | null>(null);
-  const [project, setProject] = useState<ProjectInfo | null>(null);
-  const [discovered, setDiscovered] = useState(false);
-
-  // Discovery runs once, before the map is built, because the CRS and extent it returns decide
-  // how the map is constructed.
-  useEffect(() => {
-    const ac = new AbortController();
-    void discoverProject(ac.signal).then((p) => {
-      setProject(p);
-      if (p) {
-        setCrs(p.crs);
-        setStatus(`Project "${p.name}" — ${p.elementCount.toLocaleString()} elements from the tile service.`);
-      } else if (TILE_SERVICE_URL) {
-        setStatus('Tile service reachable but has no projects yet. Run: make seed');
-      }
-      setDiscovered(true);
-    });
-    return () => ac.abort();
-  }, []);
 
   useEffect(() => {
-    if (!mapRef.current || !discovered) return;
-    let disposed = false;
-    let engine: CadEngine | null = null;
-
-    void (async () => {
-      const store = storeRef.current ?? (await MemoryStore.create());
-      storeRef.current = store;
-      if (disposed || !mapRef.current) return;
-
-      engine = new CadEngine(
-        mapRef.current,
-        store,
-        project?.id ?? LOCAL_PROJECT_ID,
-        crs,
-        {
-          onPointerMove: setCursor,
-          // The engine has already applied the right-click selection rule; the menu needs only
-          // the object it acts on and a position.
-          onContextMenu: setMenu,
-          onSelectionChanged: (ids) => setSelectedCount(ids.length),
-          onElementsDeleted: (ids) => {
-            setMenu((m) => (m?.kind === 'object' && ids.includes(m.elementId) ? null : m));
-            setProperties((p) => (p && ids.includes(p.id) ? null : p));
-          },
-          onRequestTool: setTool,
-          onElementsChanged: () => void store.count(LOCAL_PROJECT_ID).then(setCount),
-          onStatus: setStatus,
-          onSnapState: (state) => {
-            setSnapLabel(state.label);
-            setSnapEnabled(state.enabled);
-          },
+    if (!mapRef.current) return;
+    if (!canSeeGeometry) {
+      setStatus('You manage this project but have no access to its drawing. Add yourself as a member to see it.');
+      return;
+    }
+    const store = new RemoteStore(api, project.id);
+    storeRef.current = store;
+    const engine = new CadEngine(
+      mapRef.current,
+      store,
+      project.id,
+      crs,
+      {
+        onPointerMove: setCursor,
+        // The engine has already applied the right-click selection rule; the menu needs only
+        // the object it acts on and a position.
+        onContextMenu: setMenu,
+        onSelectionChanged: (ids) => setSelectedCount(ids.length),
+        onElementsDeleted: (ids) => {
+          setMenu((m) => (m?.kind === 'object' && ids.includes(m.elementId) ? null : m));
+          setProperties((p) => (p && ids.includes(p.id) ? null : p));
         },
-        TILE_SERVICE_URL && project
-          ? { tileServiceUrl: TILE_SERVICE_URL, projectExtent: project.extent }
-          : undefined,
-      );
-      engineRef.current = engine;
-      engine.setBasemapVisible(basemap);
-      engine.setBackground(viewRef.current.background);
-      engine.setTool(tool);
-      engine.setSnapModes(snapModesRef.current);
-    })();
+        onRequestTool: setTool,
+        onElementsChanged: () => void store.count().then(setCount).catch(() => undefined),
+        onStatus: setStatus,
+        onSnapState: (state) => {
+          setSnapLabel(state.label);
+          setSnapEnabled(state.enabled);
+        },
+      },
+      TILE_SERVICE_URL && project.tiling
+        ? { tileServiceUrl: TILE_SERVICE_URL, projectExtent: project.tiling.extent, getToken: () => session.accessToken() }
+        : undefined,
+    );
+    engineRef.current = engine;
+    engine.setReadOnly(!canEdit);
+    engine.setBasemapVisible(view.basemap);
+    engine.setBackground(viewRef.current.background);
+    engine.setTool(tool);
+    engine.setSnapModes(snapModesRef.current);
+    setStatus(`Project "${project.name}" — ${canEdit ? 'you can edit' : 'read-only for your role'}.`);
 
     return () => {
-      disposed = true;
-      engine?.dispose();
+      engine.dispose();
       engineRef.current = null;
     };
-    // Rebuilding the map on CRS change is correct: a project has one active CRS and data is
-    // never implicitly reprojected at rest (architecture doc section 9).
-  }, [crs, discovered, project]);
+    // One map per project. The CRS belongs to the project, so it cannot change underneath.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.id]);
 
   useEffect(() => {
+    // Read-only roles have no drawing tools (the toolbar disables them too).
+    if (!canEdit && isDrawingTool(tool)) {
+      setTool('pan');
+      return;
+    }
     engineRef.current?.setTool(tool);
-  }, [tool]);
+  }, [tool, canEdit]);
 
   // Polled rather than pushed: a state update per frame would itself cost frames.
   useEffect(() => {
@@ -246,26 +213,31 @@ export function App() {
     if (!store) return;
     propertiesRequest.current = id;
     const [rec] = await store.getExact([id]);
-    const metadata = rec ? await store.getMetadata(rec.id) : undefined;
+    // A Geometry viewer never requests attributes; the server would refuse anyway.
+    const metadata = rec && canSeeAttributes ? await store.getMetadata(rec.id) : undefined;
     // The store can be slower than the user: only the latest request may fill the panel.
     if (propertiesRequest.current !== id) return;
     setProperties(rec ? { ...rec, metadata: metadata ?? {} } : null);
-  }, []);
+  }, [canSeeAttributes]);
 
   const saveMetadata = useCallback(async (id: string, metadata: Record<string, unknown>) => {
     const store = storeRef.current;
     if (!store) return;
     const [rec] = await store.getExact([id]);
     if (!rec) return;
-    const res = await store.commit(LOCAL_PROJECT_ID, [
-      { op: 'update', id, baseVersion: rec.version, element: { metadata } },
-    ]);
-    setStatus(res.ok ? 'Metadata saved.' : 'Metadata rejected: element changed elsewhere.');
+    let res;
+    try {
+      res = await store.commit(project.id, [{ op: 'update', id, baseVersion: rec.version, element: { metadata } }]);
+    } catch (err) {
+      setStatus(`Not saved: ${(err as Error).message}`);
+      return;
+    }
+    setStatus(res.ok ? 'Attributes saved.' : 'Not saved: the object was changed by someone else. Reopen it.');
     if (res.ok) {
       const [updated] = await store.getExact([id]);
       if (updated) setProperties({ ...updated, metadata });
     }
-  }, []);
+  }, [project.id]);
 
   /** Menu → Delete removes only the right-clicked object (spec §4); the Delete key removes all. */
   const deleteFromMenu = useCallback(async (id: string) => {
@@ -277,11 +249,23 @@ export function App() {
 
   return (
     <div className="app">
+      <TopBar
+        project={project}
+        me={me}
+        onSwitchProject={onSwitchProject}
+        onMembers={() => setMembersOpen(true)}
+        onSignOut={() => session.logout()}
+        onExportMyData={async () => {
+          const data = await api.get<unknown>('/me/export');
+          downloadJson('wcad-my-data.json', data);
+        }}
+      />
       <Toolbar
         tool={tool}
         onTool={setTool}
+        readOnly={!canEdit}
         crs={crs}
-        onCrs={setCrs}
+        onCrs={() => undefined}
         basemap={basemap}
         onBasemap={(on) => updateView({ basemap: on })}
         onFinish={() => engineRef.current?.finishDrawing()}
@@ -308,9 +292,11 @@ export function App() {
             <button role="menuitem" onClick={() => void openProperties(menu.elementId)}>
               Properties
             </button>
-            <button role="menuitem" onClick={() => void deleteFromMenu(menu.elementId)}>
-              Delete
-            </button>
+            {canEdit && (
+              <button role="menuitem" onClick={() => void deleteFromMenu(menu.elementId)}>
+                Delete
+              </button>
+            )}
           </div>
         )}
         {menu?.kind === 'view' && (
@@ -328,7 +314,12 @@ export function App() {
           axisLabels={axisLabels}
           onClose={() => setProperties(null)}
           onSaveMetadata={saveMetadata}
+          attributesVisible={canSeeAttributes}
+          editable={canEdit}
         />
+        {membersOpen && (
+          <MembersPanel api={api} project={project} me={me} canManage={canManage} onClose={() => setMembersOpen(false)} />
+        )}
       </div>
 
       <CommandLine onSubmit={submitCoordinate} axisLabels={axisLabels} />
@@ -392,4 +383,13 @@ function ViewMenu(props: {
       </button>
     </div>
   );
+}
+
+function downloadJson(name: string, data: unknown): void {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

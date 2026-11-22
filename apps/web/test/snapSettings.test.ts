@@ -1,7 +1,6 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
-
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_SNAP_MODES } from '../src/map/snapping.ts';
 import { SNAP_SETTINGS_KEY, loadSnapModes, parseSnapModes, saveSnapModes, serializeSnapModes } from '../src/snapSettings.ts';

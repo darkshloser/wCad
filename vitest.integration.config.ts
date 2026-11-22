@@ -13,6 +13,8 @@ export default defineConfig({
       '@wcad/geo-core': r('./packages/geo-core/src/index.ts'),
       '@wcad/store-contract': r('./packages/store-contract/src/index.ts'),
       '@wcad/tiling': r('./packages/tiling/src/index.ts'),
+      '@wcad/access/permissions': r('./packages/access/src/permissions.ts'),
+      '@wcad/access': r('./packages/access/src/index.ts'),
       '@wcad/store-postgis': r('./packages/store-postgis/src/index.ts'),
     },
   },

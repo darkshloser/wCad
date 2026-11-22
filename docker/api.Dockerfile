@@ -16,6 +16,7 @@ COPY packages/geo-core/package.json packages/geo-core/
 COPY packages/store-contract/package.json packages/store-contract/
 COPY packages/tiling/package.json packages/tiling/
 COPY packages/store-postgis/package.json packages/store-postgis/
+COPY packages/access/package.json packages/access/
 COPY apps/web/package.json apps/web/
 COPY apps/api/package.json apps/api/
 COPY apps/tiles/package.json apps/tiles/

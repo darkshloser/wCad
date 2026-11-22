@@ -1,20 +1,23 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { type Route, pathFor, routeFromPath } from './routes.ts';
 import { Landing } from './landing/Landing.tsx';
 import { Register } from './landing/Register.tsx';
+import { AuthSession, oidcConfigFromEnv } from './auth/oidc.ts';
+import { AuthGate } from './shell/AuthGate.tsx';
 
-// The CAD application (OpenLayers, the stores, proj4…) is loaded only when entered, so the public
+// The application (project picker, OpenLayers, proj4…) is loaded only when entered, so the public
 // pages open instantly.
-const App = lazy(() => import('./App.tsx').then((m) => ({ default: m.App })));
+const AppShell = lazy(() => import('./shell/AppShell.tsx').then((m) => ({ default: m.AppShell })));
+
+/** One sign-in session for the page's lifetime; tokens stay in memory (access-control spec §1). */
+const session = new AuthSession(oidcConfigFromEnv(import.meta.env, window.location.origin));
 
 export function Root() {
   const [route, setRoute] = useState<Route>(() => routeFromPath(window.location.pathname));
@@ -37,11 +40,21 @@ export function Root() {
 
   if (route === 'app') {
     return (
-      <Suspense fallback={<div className="lp-loading">Loading wCAD…</div>}>
-        <App />
-      </Suspense>
+      <AuthGate session={session}>
+        <Suspense fallback={<div className="lp-loading">Loading wCAD…</div>}>
+          <AppShell session={session} />
+        </Suspense>
+      </AuthGate>
     );
   }
-  if (route === 'register') return <Register onNavigate={navigate} />;
+  if (route === 'register') {
+    return (
+      <Register
+        onNavigate={navigate}
+        // Account created: sign in on Keycloak with the email already filled in.
+        onRegistered={(email) => void session.login({ returnTo: '/app', loginHint: email })}
+      />
+    );
+  }
   return <Landing onNavigate={navigate} />;
 }

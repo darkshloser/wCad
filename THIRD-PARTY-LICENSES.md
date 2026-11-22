@@ -1,10 +1,14 @@
 # Third-Party Licenses
 
-wCAD is licensed under the GNU Affero General Public License v3 (see `LICENSE`). Because AGPL-3.0 is a strong copyleft licence, every dependency has to be checked for terms that are incompatible with it — and, if you later dual-license commercially, for terms that would interfere with that. This document records the current position and the reasoning.
+wCAD is **proprietary software of Geosoftware Ltd., all rights reserved** (see `LICENSE`), delivered as a **hosted service (SaaS)**. Every dependency therefore has to be checked for terms that would force wCAD's own code open, restrict commercial use, or impose obligations on a hosted service. This document records the current position and the reasoning.
 
-**Note on AGPL compatibility:** AGPL-3.0 can incorporate MIT, BSD, ISC and Apache-2.0 code without difficulty. It is *not* compatible with GPL-2.0-only code, which is why the PostGIS position below matters.
+**Rules of thumb for a proprietary SaaS product:**
 
-**This is engineering diligence, not legal advice.** Before you sell a licence, have a lawyer review this list.
+- **Permissive** licences (MIT, BSD, ISC, Apache-2.0, PostgreSQL, public domain) are fine. Obligation: keep their copyright and licence notices. For code shipped to the browser (OpenLayers, React, proj4js, RBush) that means providing the notices to users, e.g. a third-party licences page; for server-side code, in the deployment.
+- **GPL / LGPL** are fine for separate programs talked to over a protocol (PostGIS, Keycloak's own dependencies) and, for LGPL, for libraries that are only imported (psycopg). Never copy GPL code into wCAD or link it into wCAD's own modules.
+- **AGPL and SSPL are not acceptable** anywhere in the service: their network clauses apply precisely to hosted software and would require publishing wCAD's source. This is why Redis and MinIO were replaced.
+
+**This is engineering diligence, not legal advice.** Before charging for the service, have a lawyer review this list.
 
 ---
 
@@ -33,6 +37,10 @@ wCAD is licensed under the GNU Affero General Public License v3 (see `LICENSE`).
 | ioredis | MIT | Safe |
 | Testcontainers | MIT | Safe |
 | SeaweedFS (optional) | Apache-2.0 | Safe |
+| Keycloak | Apache-2.0 | Safe — separate server (identity provider) |
+| jose | MIT | Safe — token verification in the API and tile service |
+| psycopg 3 | **LGPL-3.0** | Safe — imported library in the Python workers, not modified |
+| Playwright | Apache-2.0 | Safe — test tooling only |
 
 ---
 
@@ -40,7 +48,7 @@ wCAD is licensed under the GNU Affero General Public License v3 (see `LICENSE`).
 
 ### PostGIS — GPL-2.0-or-later
 
-PostGIS is genuinely GPL, which sounds alarming for a commercially licensed product. In practice it is fine, for two reasons:
+PostGIS is genuinely GPL, which sounds alarming for a proprietary product. In practice it is fine, for two reasons (and as a hosted service wCAD does not distribute PostGIS at all, so even the second applies only if installation images are ever handed to someone):
 
 1. **wCAD talks to PostGIS over the PostgreSQL wire protocol as a separate server process.** Communicating with an independent program over a documented network protocol does not make your program a derivative work of it. This is the same position every commercial application that runs against a GPL database relies on.
 2. **Distributing a Docker image containing PostGIS is distributing GPL software**, which triggers the GPL's own obligations for *that software* — include the licence text and offer the corresponding source. PostGIS source is publicly available, so compliance is a documentation task. It does not reach into wCAD's own code, because the two are aggregated, not linked.

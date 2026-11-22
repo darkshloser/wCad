@@ -1,7 +1,7 @@
 #!/usr/bin/env pwsh
 # wCAD — CAD/GIS Web Application
-# Copyright (C) 2026 Dobromir
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 #
 # PowerShell task runner — the Windows equivalent of the Makefile.
 #
@@ -45,6 +45,7 @@ function Get-Port([string]$name, [int]$fallback) {
 $TilesUrl = "http://localhost:$(Get-Port 'TILES_PORT' 3001)"
 $WebUrl = "http://localhost:$(Get-Port 'WEB_PORT' 5173)"
 $ApiUrl = "http://localhost:$(Get-Port 'API_PORT' 3000)"
+$KeycloakUrl = "http://localhost:$(Get-Port 'KEYCLOAK_PORT' 8080)"
 
 function Invoke-Checked([string[]]$Command) {
     Write-Host "> $($Command -join ' ')" -ForegroundColor DarkGray
@@ -122,7 +123,9 @@ $Tasks = [ordered]@{
     'import-bench'     = 'Phase 3 exit gate: import 10M entities against the budgets'
     'bench'            = 'Benchmark the tile service against the Phase 2 budgets'
     'verify'           = 'Phase 2 exit gate: unit + integration + health + budgets'
-    'projects'         = 'List projects known to the tile service'
+    'projects'         = 'List all projects and their owners (database view)'
+    'keycloak-logs'    = 'Tail the Keycloak (sign-in) logs'
+    'keycloak-reset'   = 'Re-import the Keycloak realm (deletes Keycloak users/settings, not wCAD data)'
     'tile-metrics'     = 'Show tile cache counters'
     'psql'             = 'psql into the database'
     'valkey'           = 'valkey-cli against the cache'
@@ -168,9 +171,15 @@ switch ($Task.ToLowerInvariant()) {
         Invoke-Checked ($Compose + @('run', '--rm', 'workers', 'python', '-m', 'wcad_workers.migrate'))
 
         Write-Host ''
-        Write-Host "  web     $WebUrl" -ForegroundColor Green
-        Write-Host "  tiles   $TilesUrl/health" -ForegroundColor Green
-        Write-Host "  api     $ApiUrl/health" -ForegroundColor Green
+        Write-Host "  web         $WebUrl" -ForegroundColor Green
+        Write-Host "  tiles       $TilesUrl/health" -ForegroundColor Green
+        Write-Host "  api         $ApiUrl/health" -ForegroundColor Green
+        Write-Host "  sign-in     $KeycloakUrl/realms/wcad/account" -ForegroundColor Green
+        Write-Host "  Keycloak    $KeycloakUrl/admin   (admin / admin unless KEYCLOAK_ADMIN_PASSWORD is set)" -ForegroundColor Green
+        Write-Host ''
+        Write-Host '  dev users:  owner@wcad.local, editor@wcad.local, viewer@wcad.local,'
+        Write-Host '              geometry@wcad.local, admin@wcad.local  (password: wcad-dev-password)'
+        Write-Host '  Keycloak needs ~30 s on first start; if sign-in fails right away, wait and retry.'
         Write-Host ''
         Write-Host '  next:   .\wcad.ps1 seed        (load a fixture)'
         Write-Host '          .\wcad.ps1 verify      (run the Phase 2 exit gate)'
@@ -335,14 +344,25 @@ switch ($Task.ToLowerInvariant()) {
     }
 
     'projects' {
-        $result = Get-Json "$TilesUrl/projects"
-        if ($result.projects.Count -eq 0) {
-            Write-Host 'No projects loaded. Run: .\wcad.ps1 seed -File fixtures\blocks.dxf' -ForegroundColor Yellow
-        }
-        else {
-            $result.projects | Format-Table id, name, crs, elementCount -AutoSize
-            Write-Host "Open: $WebUrl/?project=$($result.projects[0].id)" -ForegroundColor Green
-        }
+        Assert-Docker
+        # Projects are private now (no anonymous listing), so read them as the database owner.
+        Invoke-Checked ($Compose + @('exec', 'postgis', 'psql', '-U', 'wcad', '-d', 'wcad', '-c',
+                "SELECT p.id, p.name, p.crs_code AS crs, (SELECT string_agg(COALESCE(u.email, m.principal), ', ') FROM project_members m LEFT JOIN users u ON m.principal_type = 'user' AND u.id::text = m.principal WHERE m.project_id = p.id AND m.role = 'owner') AS owners FROM projects p ORDER BY p.id"))
+    }
+
+    'keycloak-logs' { Assert-Docker; Invoke-Checked ($Compose + @('logs', '-f', 'keycloak')) }
+
+    'keycloak-reset' {
+        Assert-Docker
+        # The realm in docker/keycloak/realm is imported only into an EMPTY Keycloak. Dropping
+        # Keycloak's own database ("keycloak") re-imports it. wCAD's data (database "wcad":
+        # projects, members) is not touched, but users registered in Keycloak are gone.
+        Invoke-Checked ($Compose + @('rm', '-s', '-f', 'keycloak'))
+        Invoke-Checked ($Compose + @('exec', 'postgis', 'psql', '-U', 'wcad', '-d', 'wcad', '-c', 'DROP DATABASE IF EXISTS keycloak WITH (FORCE)'))
+        # Recreate it now rather than waiting for the PostGIS health check to notice.
+        Invoke-Checked ($Compose + @('exec', 'postgis', 'psql', '-U', 'wcad', '-d', 'wcad', '-c', 'CREATE DATABASE keycloak'))
+        Invoke-Checked ($Compose + @('up', '-d', 'keycloak'))
+        Write-Host "Keycloak restarted with a fresh realm import: $KeycloakUrl/admin" -ForegroundColor Green
     }
 
     'tile-metrics' {

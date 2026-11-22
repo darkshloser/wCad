@@ -1,13 +1,12 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
 import { type Page, expect, test } from '@playwright/test';
+import { openFreshProject } from './auth.ts';
 
 /**
  * Toolbar and selection behaviour, against knowledge/selection-spec.md.
@@ -88,7 +87,7 @@ async function colourNear(page: Page, x: number, y: number, kind: 'selection' | 
 
 test.describe('selection spec', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto('/app');
+    await openFreshProject(page);
     await page.waitForSelector('.map canvas', { timeout: 30_000 });
     await page.waitForTimeout(1500);
   });
@@ -384,7 +383,7 @@ test.describe('snapping spec', () => {
   }
 
   test.beforeEach(async ({ page }) => {
-    await page.goto('/app');
+    await openFreshProject(page);
     await page.waitForSelector('.map canvas', { timeout: 30_000 });
     await page.waitForTimeout(1500);
   });
@@ -489,9 +488,9 @@ test.describe('snapping spec v2', () => {
   }
 
   test.beforeEach(async ({ page }) => {
-    await page.goto('/app');
+    await page.goto('/');
     await page.evaluate(() => localStorage.removeItem('wcad.snapModes.v1'));
-    await page.reload();
+    await openFreshProject(page);
     await page.waitForSelector('.map canvas', { timeout: 30_000 });
     await page.waitForTimeout(1500);
   });
@@ -588,7 +587,7 @@ test.describe('line tool', () => {
   }
 
   test.beforeEach(async ({ page }) => {
-    await page.goto('/app');
+    await openFreshProject(page);
     await page.waitForSelector('.map canvas', { timeout: 30_000 });
     await page.waitForTimeout(1500);
   });

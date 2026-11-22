@@ -1,7 +1,6 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
-
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 import { describe, expect, it, vi } from 'vitest';
 import { MemoryTier, TileCache, type TileCacheTier } from '../src/cache.ts';
 

@@ -1,11 +1,9 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
 /**
  * Tile service benchmark — the Phase 2 exit gate, executable.
@@ -25,6 +23,10 @@
 
 import { createTileScheme, resolution, tileCount, tilesForBBox } from '@wcad/tiling';
 import type { BBox } from '@wcad/geo-core';
+import { type BenchAccess, benchAccess } from './benchAuth.ts';
+
+/** Set once signed in; every tile request carries the token (tiles are private). */
+let authToken: () => Promise<string> = async () => '';
 
 interface ProjectInfo {
   id: string;
@@ -73,7 +75,9 @@ function percentile(values: readonly number[], p: number): number {
 
 async function fetchTile(url: string, projectId: string, z: number, x: number, y: number): Promise<Sample> {
   const started = performance.now();
-  const res = await fetch(`${url}/tiles/${projectId}/${z}/${x}/${y}.mvt`);
+  const res = await fetch(`${url}/tiles/${projectId}/${z}/${x}/${y}.mvt`, {
+    headers: { authorization: `Bearer ${await authToken()}` },
+  });
   const body = await res.arrayBuffer();
   return {
     ms: performance.now() - started,
@@ -107,20 +111,23 @@ async function main(): Promise<void> {
 
   console.log(`tile benchmark against ${url}\n`);
 
-  const projectsRes = await fetch(`${url}/projects`).catch(() => null);
-  if (!projectsRes?.ok) {
+  const health = await fetch(`${url}/health`).catch(() => null);
+  if (!health?.ok) {
     console.error(`Cannot reach the tile service at ${url}.`);
-    console.error('Start the stack with `make up`, then seed data with `make seed`.');
+    console.error('Start the stack with `.\\wcad.ps1 up`, then seed data with `.\\wcad.ps1 seed`.');
     process.exit(2);
   }
 
-  const { projects } = (await projectsRes.json()) as { projects: ProjectInfo[] };
-  if (projects.length === 0) {
-    console.error('The tile service has no projects. Load one with: make seed FILE=fixtures/blocks.dxf');
+  // Tiles are private: sign in as the benchmark's service account (see benchAuth.ts).
+  let access: BenchAccess;
+  try {
+    access = await benchAccess(wantedProject);
+  } catch (err) {
+    console.error((err as Error).message);
     process.exit(2);
   }
-
-  const project = projects.find((p) => p.id === wantedProject) ?? projects[0]!;
+  authToken = access.token;
+  const project = access.project;
   const scheme = createTileScheme(project.crs, project.extent, { maxZoom: 24 });
 
   console.log(`project ${project.id} "${project.name}"`);

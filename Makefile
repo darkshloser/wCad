@@ -9,7 +9,7 @@ FILE ?= fixtures/small.dxf
 
 .PHONY: help up down logs ps test test-watch test-integration typecheck lint depcruise \
         shell psql valkey seed bench tile-metrics projects verify e2e fixtures fixture-large \
-        flush-tiles test-workers import import-bench migrate migrate-status clean
+        flush-tiles test-workers import import-bench migrate migrate-status clean keycloak-logs keycloak-reset
 
 help:
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
@@ -33,6 +33,7 @@ up: ## Start the full stack
 	@echo "  web     http://localhost:$(or $(WEB_PORT),5173)"
 	@echo "  tiles   http://localhost:$(or $(TILES_PORT),3001)/health"
 	@echo "  api     http://localhost:$(or $(API_PORT),3000)/health"
+	@echo "  Keycloak http://localhost:$(or $(KEYCLOAK_PORT),8080)/admin  (admin / admin)"
 	@echo ""
 	@echo "  next:   make seed        (load a fixture)"
 	@echo "          make verify      (run the Phase 2 exit gate)"
@@ -120,8 +121,17 @@ bench: ## Benchmark the tile service against the Phase 2 budgets
 tile-metrics: ## Show tile cache counters
 	@curl -s $(TILES_URL)/metrics
 
-projects: ## List projects known to the tile service
-	@curl -s $(TILES_URL)/projects
+projects: ## List all projects and their owners (database view)
+	$(COMPOSE) exec postgis psql -U wcad -d wcad -c "SELECT p.id, p.name, p.crs_code AS crs FROM projects p ORDER BY p.id"
+
+keycloak-logs: ## Tail the Keycloak (sign-in) logs
+	$(COMPOSE) logs -f keycloak
+
+keycloak-reset: ## Re-import the Keycloak realm (deletes Keycloak users/settings, not wCAD data)
+	$(COMPOSE) rm -s -f keycloak
+	$(COMPOSE) exec postgis psql -U wcad -d wcad -c 'DROP DATABASE IF EXISTS keycloak WITH (FORCE)'
+	$(COMPOSE) exec postgis psql -U wcad -d wcad -c 'CREATE DATABASE keycloak'
+	$(COMPOSE) up -d keycloak
 
 verify: ## Phase 2 exit gate: unit + integration + budgets, end to end
 	@echo "== 1/4 unit, property and contract tests =="

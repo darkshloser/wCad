@@ -1,11 +1,9 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
 import { defaultRegistry } from '@wcad/geo-core';
 import type { ReactNode } from 'react';
@@ -54,6 +52,8 @@ function HandIcon() {
 export function Toolbar(props: {
   tool: ToolName;
   onTool: (t: ToolName) => void;
+  /** Read-only roles: drawing tools are disabled. */
+  readOnly?: boolean;
   crs: string;
   onCrs: (c: string) => void;
   basemap: boolean;
@@ -76,8 +76,9 @@ export function Toolbar(props: {
         {TOOLS.map((t) => (
           <button
             key={t.id}
-            title={t.hint}
+            title={props.readOnly && t.id !== 'pan' && t.id !== 'select' ? 'Your role in this project is read-only' : t.hint}
             className={props.tool === t.id ? 'active' : ''}
+            disabled={Boolean(props.readOnly) && t.id !== 'pan' && t.id !== 'select'}
             onClick={() => props.onTool(t.id)}
           >
             {t.icon}
@@ -105,7 +106,7 @@ export function Toolbar(props: {
 
       <div className="group">
         <label htmlFor="crs">CRS</label>
-        <select id="crs" value={props.crs} onChange={(e) => props.onCrs(e.target.value)}>
+        <select id="crs" value={props.crs} disabled title="The project's coordinate reference system" onChange={(e) => props.onCrs(e.target.value)}>
           {defaultRegistry
             .list()
             .filter((d) => d.units === 'm')

@@ -1,11 +1,9 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
 import type { Pool, PoolClient } from 'pg';
 import type { BBox, ElementKind } from '@wcad/geo-core';
@@ -30,7 +28,7 @@ import {
   selectLodForZoom,
   tileBBox,
 } from '@wcad/tiling';
-import { bboxDiagonal, buildLodGeometries, computeBBox, toWkbGeometry } from './geometryMapping.ts';
+import { bboxDiagonal, buildLodGeometries, computeBBox, displayCoords, toWkbGeometry } from './geometryMapping.ts';
 import { buildTileQuery, concatMvtLayers } from './tileQuery.ts';
 import { decodeEwkb, encodeEwkb, fromHex, toHex } from './wkb.ts';
 
@@ -44,6 +42,15 @@ import { decodeEwkb, encodeEwkb, fromHex, toHex } from './wkb.ts';
  * All geometry crosses the wire as EWKB hex rather than WKT, so float64 coordinates round-trip
  * bit-exactly (guardrail G2). See `wkb.ts` for why text encoding was rejected.
  */
+export interface PostgresStoreOptions {
+  /**
+   * Read attributes through the element_metadata() database function instead of the column.
+   * Required when connected as the restricted wcad_app role (migration 002), which cannot select
+   * the attribute column at all.
+   */
+  readonly attributesViaFunction?: boolean;
+}
+
 export class PostgresStore implements GeometryStore {
   readonly name = 'postgis';
 
@@ -53,11 +60,13 @@ export class PostgresStore implements GeometryStore {
   readonly #pool: Pool;
   readonly #scheme: TileScheme;
   readonly #srid: number;
+  readonly #attributesViaFunction: boolean;
 
-  constructor(pool: Pool, scheme: TileScheme, srid: number) {
+  constructor(pool: Pool, scheme: TileScheme, srid: number, opts: PostgresStoreOptions = {}) {
     this.#pool = pool;
     this.#scheme = scheme;
     this.#srid = srid;
+    this.#attributesViaFunction = opts.attributesViaFunction ?? false;
   }
 
   async getExact(ids: readonly string[]): Promise<ElementRecord[]> {
@@ -142,8 +151,13 @@ export class PostgresStore implements GeometryStore {
   }
 
   async getMetadata(id: string): Promise<Readonly<Record<string, unknown>> | undefined> {
+    // Under the restricted role, attributes are readable only through element_metadata(), which
+    // checks "See attributes" and audits the read (access-control spec §4). Trusted connections
+    // (owner role: workers, conformance tests) read the column directly.
     const { rows } = await this.#pool.query(
-      'SELECT metadata FROM elements WHERE id = $1::bigint AND deleted_at IS NULL',
+      this.#attributesViaFunction
+        ? 'SELECT element_metadata(project_id, id) AS metadata FROM elements WHERE id = $1::bigint AND deleted_at IS NULL'
+        : 'SELECT metadata FROM elements WHERE id = $1::bigint AND deleted_at IS NULL',
       [id],
     );
     return (rows[0]?.metadata as Record<string, unknown> | null) ?? undefined;
@@ -345,7 +359,7 @@ export class PostgresStore implements GeometryStore {
     // Update: read the previous footprint first so the old tiles are invalidated too, otherwise
     // a moved element leaves a ghost behind in the cache.
     const { rows: prevRows } = await client.query(
-      `SELECT layer_id::text, kind, params, metadata, Box2D(geom)::text AS bbox_text,
+      `SELECT layer_id::text, kind, params, Box2D(geom)::text AS bbox_text,
               encode(ST_AsEWKB(geom), 'hex') AS geom_hex, z_values
          FROM elements WHERE id = $1::bigint`,
       [change.id],
@@ -361,9 +375,13 @@ export class PostgresStore implements GeometryStore {
       crs: change.element.crs ?? String(this.#srid),
       coords: change.element.coords ?? decodeCoords(prev.geom_hex as string, prev.z_values as number[] | null),
       params: change.element.params ?? (prev.params as Record<string, number> | null) ?? undefined,
-      metadata: change.element.metadata ?? (prev.metadata as Record<string, unknown> | null) ?? undefined,
     };
     const encoded = this.#encode(merged);
+
+    // Attributes are written only when the change carries them, and never read here: under the
+    // restricted wcad_app role the attribute column is not even selectable (access-control spec
+    // §4), and an UPDATE that mentions a column in an expression needs SELECT on it.
+    const setsMetadata = change.element.metadata !== undefined;
 
     const { rows } = await client.query(
       `UPDATE elements SET
@@ -372,7 +390,7 @@ export class PostgresStore implements GeometryStore {
           z_values = $5, params = $6,
           geom_lod1 = ${lodExpr(7)}, geom_lod2 = ${lodExpr(8)}, geom_lod3 = ${lodExpr(9)},
           bbox = Box2D(ST_GeomFromEWKB(decode($4, 'hex'))), bbox_diag = $10,
-          metadata = $11, version = version + 1, updated_at = now()
+          ${setsMetadata ? 'metadata = $11,' : ''} version = version + 1, updated_at = now()
         WHERE id = $1::bigint
         RETURNING version`,
       [
@@ -386,7 +404,7 @@ export class PostgresStore implements GeometryStore {
         encoded.lod2Hex,
         encoded.lod3Hex,
         encoded.bboxDiag,
-        merged.metadata ?? null,
+        ...(setsMetadata ? [change.element.metadata ?? null] : []),
       ],
     );
 
@@ -398,10 +416,12 @@ export class PostgresStore implements GeometryStore {
   }
 
   #encode(el: NewElement) {
-    const geom = toWkbGeometry(el.kind, el.coords, this.#srid);
-    const lods = buildLodGeometries(el.kind, el.coords, this.#srid);
-    const bbox = computeBBox(el.coords, el.params);
-    const zValues = el.coords.every((c) => c.length >= 3) ? el.coords.map((c) => c[2]!) : null;
+    // Circles and arcs: the stored path is tessellated from params, not the clicked points.
+    const path = displayCoords(el.kind, el.coords, el.params);
+    const geom = toWkbGeometry(el.kind, path, this.#srid);
+    const lods = buildLodGeometries(el.kind, path, this.#srid);
+    const bbox = computeBBox(path);
+    const zValues = path.every((c) => c.length >= 3) ? path.map((c) => c[2]!) : null;
 
     return {
       geomHex: toHex(encodeEwkb(geom)),

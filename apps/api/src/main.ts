@@ -1,42 +1,140 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
-import { createServer } from 'node:http';
+import { type IncomingMessage, type ServerResponse, createServer } from 'node:http';
+import pg from 'pg';
+import { asService, createTokenVerifier } from '@wcad/access';
+import { fallbackExtentFromEnv } from '@wcad/store-postgis';
+import { createApi } from './app.ts';
+import { KeycloakAdmin } from './keycloak.ts';
 
 /**
- * API placeholder.
- *
- * Phase 1 delivers the foundations only, and the demo app runs entirely on the in-memory
- * reference store, so nothing here is on the critical path yet. It exists so the Docker stack
- * is complete and health-checkable from day one.
- *
- * Phase 2 replaces this with the NestJS application described in the architecture doc:
- * elements CRUD, the exact-geometry endpoint, snap candidates, tiles and WebSocket rooms.
+ * wCAD API server (knowledge/access-control-spec.md). Configuration comes from the environment
+ * (docker-compose.yml). It connects to PostgreSQL as the restricted `wcad_app` role.
  */
 
-const PORT = Number(process.env['PORT'] ?? 3000);
+const env = process.env;
+const required = (name: string): string => {
+  const v = env[name];
+  if (!v) throw new Error(`Missing environment variable ${name}`);
+  return v;
+};
 
-const server = createServer((req, res) => {
-  if (req.url === '/health') {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', phase: 1, service: 'api' }));
-    return;
-  }
-  res.writeHead(501, { 'content-type': 'application/json' });
-  res.end(
-    JSON.stringify({
-      error: 'Not implemented',
-      detail: 'The API lands in Phase 2. See docs/IMPLEMENTATION-PLAN.md section 6.',
-    }),
-  );
+const PORT = Number(env['PORT'] ?? 3000);
+const WEB_ORIGIN = env['WEB_ORIGIN'] ?? 'http://localhost:5173';
+const TRUST_PROXY = env['TRUST_PROXY'] === '1';
+const MAX_BODY_BYTES = 10 * 1024 * 1024;
+const AUDIT_RETENTION_DAYS = Number(env['AUDIT_RETENTION_DAYS'] ?? 365);
+
+const pool = new pg.Pool({ connectionString: required('DATABASE_URL'), max: 20 });
+
+const handle = createApi({
+  pool,
+  verify: createTokenVerifier({
+    issuer: required('OIDC_ISSUER'),
+    jwksUrl: required('OIDC_JWKS_URL'),
+    audience: env['OIDC_AUDIENCE'] ?? 'wcad-api',
+  }),
+  directory: new KeycloakAdmin({
+    baseUrl: required('KEYCLOAK_URL'),
+    realm: env['KEYCLOAK_REALM'] ?? 'wcad',
+    clientId: env['KEYCLOAK_CLIENT_ID'] ?? 'wcad-api',
+    clientSecret: required('KEYCLOAK_CLIENT_SECRET'),
+  }),
+  fallbackExtent: fallbackExtentFromEnv(env),
 });
 
+const server = createServer(async (req, res) => {
+  // CORS: only the wCAD web app may call the API from a browser.
+  res.setHeader('access-control-allow-origin', WEB_ORIGIN);
+  res.setHeader('vary', 'origin');
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'access-control-allow-methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+      'access-control-allow-headers': 'authorization, content-type',
+      'access-control-max-age': '600',
+    });
+    return res.end();
+  }
+
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  let body: unknown;
+  try {
+    body = await readJson(req);
+  } catch (err) {
+    return send(res, (err as { status?: number }).status ?? 400, { error: 'bad_request', message: (err as Error).message });
+  }
+
+  const response = await handle({
+    method: req.method ?? 'GET',
+    path: url.pathname,
+    params: {},
+    query: url.searchParams,
+    headers: req.headers as Record<string, string | undefined>,
+    body,
+    ip: clientAddress(req),
+  });
+  send(res, response.status, response.body);
+});
+
+/**
+ * The caller's address for rate limiting. With TRUST_PROXY=1 (the API sits behind the web dev
+ * server or a reverse proxy) it is the last X-Forwarded-For entry — the one our proxy appended;
+ * earlier entries are client-supplied and not trusted.
+ */
+function clientAddress(req: IncomingMessage): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (TRUST_PROXY && typeof forwarded === 'string') {
+    const last = forwarded.split(',').pop()?.trim();
+    if (last) return last;
+  }
+  return req.socket.remoteAddress ?? 'unknown';
+}
+
+function send(res: ServerResponse, status: number, body: unknown): void {
+  const text = body === undefined ? '' : JSON.stringify(body);
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    'content-length': String(Buffer.byteLength(text)),
+    'cache-control': 'no-store',
+  });
+  res.end(text);
+}
+
+async function readJson(req: IncomingMessage): Promise<unknown> {
+  if (req.method === 'GET' || req.method === 'HEAD') return undefined;
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > MAX_BODY_BYTES) throw Object.assign(new Error('Request body too large.'), { status: 413 });
+    chunks.push(chunk as Buffer);
+  }
+  if (size === 0) return undefined;
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw Object.assign(new Error('Body must be valid JSON.'), { status: 400 });
+  }
+}
+
+// Audit retention (spec §5): purge once at start and then daily.
+async function purgeAudit(): Promise<void> {
+  try {
+    const n = await asService(pool, async (c) => (await c.query('SELECT app_purge_audit($1) AS n', [AUDIT_RETENTION_DAYS])).rows[0].n);
+    if (n > 0) console.log(`[api] purged ${n} audit entries older than ${AUDIT_RETENTION_DAYS} days`);
+  } catch (err) {
+    // Before migration 002 has run the function does not exist yet; try again tomorrow.
+    console.warn('[api] audit purge skipped:', (err as Error).message);
+  }
+}
+setTimeout(() => void purgeAudit(), 30_000);
+setInterval(() => void purgeAudit(), 24 * 60 * 60_000);
+
 server.listen(PORT, () => {
-  console.log(`[api] listening on :${PORT} (Phase 1 placeholder)`);
+  console.log(`[api] listening on :${PORT} (web origin ${WEB_ORIGIN})`);
 });

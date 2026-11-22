@@ -1,0 +1,234 @@
+{
+  "realm": "wcad",
+  "displayName": "wCAD",
+  "enabled": true,
+  "sslRequired": "external",
+  "registrationAllowed": true,
+  "registrationEmailAsUsername": true,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "resetPasswordAllowed": true,
+  "rememberMe": false,
+  "verifyEmail": false,
+  "bruteForceProtected": true,
+  "failureFactor": 5,
+  "waitIncrementSeconds": 60,
+  "maxFailureWaitSeconds": 900,
+  "passwordPolicy": "length(12) and notUsername and notEmail",
+  "accessTokenLifespan": 300,
+  "ssoSessionIdleTimeout": 1800,
+  "ssoSessionMaxLifespan": 36000,
+  "roles": {
+    "realm": [
+      {
+        "name": "wcad-admin",
+        "description": "wCAD system administrator: sees every project and manages its members (not its data)."
+      }
+    ]
+  },
+  "groups": [
+    {
+      "name": "Survey team",
+      "path": "/Survey team"
+    },
+    {
+      "name": "GIS team",
+      "path": "/GIS team"
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "wcad-web",
+      "name": "wCAD web application",
+      "enabled": true,
+      "publicClient": true,
+      "protocol": "openid-connect",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": [
+        "http://localhost:5173/*"
+      ],
+      "webOrigins": [
+        "http://localhost:5173"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "http://localhost:5173/*"
+      },
+      "protocolMappers": [
+        {
+          "name": "wcad-api audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "wcad-api",
+            "id.token.claim": "false",
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "consentRequired": false,
+          "config": {
+            "full.path": "false",
+            "claim.name": "groups",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "wcad-api",
+      "name": "wCAD API (service account: registration, user and group lookup)",
+      "enabled": true,
+      "publicClient": false,
+      "protocol": "openid-connect",
+      "clientAuthenticatorType": "client-secret",
+      "secret": "${WCAD_API_CLIENT_SECRET}",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true
+    },
+    {
+      "clientId": "wcad-bench",
+      "name": "wCAD tile benchmark (development only)",
+      "enabled": true,
+      "publicClient": false,
+      "protocol": "openid-connect",
+      "clientAuthenticatorType": "client-secret",
+      "secret": "${WCAD_BENCH_CLIENT_SECRET}",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "protocolMappers": [
+        {
+          "name": "wcad-api audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "wcad-api",
+            "id.token.claim": "false",
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "service-account-wcad-api",
+      "enabled": true,
+      "serviceAccountClientId": "wcad-api",
+      "clientRoles": {
+        "realm-management": [
+          "manage-users",
+          "view-users",
+          "query-users",
+          "query-groups"
+        ]
+      }
+    },
+    {
+      "username": "admin@wcad.local",
+      "email": "admin@wcad.local",
+      "firstName": "Ada",
+      "lastName": "Admin",
+      "enabled": true,
+      "emailVerified": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "wcad-dev-password",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "wcad-admin"
+      ],
+      "groups": []
+    },
+    {
+      "username": "owner@wcad.local",
+      "email": "owner@wcad.local",
+      "firstName": "Olivia",
+      "lastName": "Owner",
+      "enabled": true,
+      "emailVerified": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "wcad-dev-password",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [],
+      "groups": []
+    },
+    {
+      "username": "editor@wcad.local",
+      "email": "editor@wcad.local",
+      "firstName": "Ed",
+      "lastName": "Editor",
+      "enabled": true,
+      "emailVerified": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "wcad-dev-password",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [],
+      "groups": [
+        "/Survey team"
+      ]
+    },
+    {
+      "username": "viewer@wcad.local",
+      "email": "viewer@wcad.local",
+      "firstName": "Vera",
+      "lastName": "Viewer",
+      "enabled": true,
+      "emailVerified": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "wcad-dev-password",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [],
+      "groups": []
+    },
+    {
+      "username": "geometry@wcad.local",
+      "email": "geometry@wcad.local",
+      "firstName": "Gary",
+      "lastName": "Geometry",
+      "enabled": true,
+      "emailVerified": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "wcad-dev-password",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [],
+      "groups": []
+    }
+  ]
+}

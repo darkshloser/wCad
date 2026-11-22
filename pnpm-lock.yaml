@@ -26,15 +26,34 @@ importers:
 
   apps/api:
     dependencies:
+      '@wcad/access':
+        specifier: workspace:*
+        version: link:../../packages/access
       '@wcad/geo-core':
         specifier: workspace:*
         version: link:../../packages/geo-core
       '@wcad/store-contract':
         specifier: workspace:*
         version: link:../../packages/store-contract
+      '@wcad/store-postgis':
+        specifier: workspace:*
+        version: link:../../packages/store-postgis
+      '@wcad/tiling':
+        specifier: workspace:*
+        version: link:../../packages/tiling
+      pg:
+        specifier: ^8.13.1
+        version: 8.23.0
+    devDependencies:
+      '@types/pg':
+        specifier: ^8.11.10
+        version: 8.23.1
 
   apps/tiles:
     dependencies:
+      '@wcad/access':
+        specifier: workspace:*
+        version: link:../../packages/access
       '@wcad/geo-core':
         specifier: workspace:*
         version: link:../../packages/geo-core
@@ -56,6 +75,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@wcad/access':
+        specifier: workspace:*
+        version: link:../../packages/access
       '@wcad/geo-core':
         specifier: workspace:*
         version: link:../../packages/geo-core
@@ -96,6 +118,22 @@ importers:
       vite:
         specifier: ^5.4.10
         version: 5.4.21(@types/node@22.20.1)
+
+  packages/access:
+    dependencies:
+      jose:
+        specifier: ^5.9.6
+        version: 5.10.0
+      pg:
+        specifier: ^8.13.1
+        version: 8.23.0
+    devDependencies:
+      '@types/pg':
+        specifier: ^8.11.10
+        version: 8.23.1
+      testcontainers:
+        specifier: ^10.13.2
+        version: 10.28.0
 
   packages/geo-core:
     dependencies:
@@ -1133,6 +1171,9 @@ packages:
 
   jackspeak@3.4.3:
     resolution: {integrity: sha512-OGlZQpz2yfahA/Rd1Y8Cd9SIEsqvXkLVoSw/cgwhnhFMDbsQFeZYoJJ7bIZBS9BcamUW96asq/npPWugM+RQBw==}
+
+  jose@5.10.0:
+    resolution: {integrity: sha512-s+3Al/p9g32Iq+oqXxkW//7jk2Vig6FF1CFqzVXoTUXt2qz89YWbL+OwS17NFYEvxC35n0FKeGO2LGYSxeM2Gg==}
 
   js-tokens@4.0.0:
     resolution: {integrity: sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==}
@@ -2741,6 +2782,8 @@ snapshots:
       '@isaacs/cliui': 8.0.2
     optionalDependencies:
       '@pkgjs/parseargs': 0.11.0
+
+  jose@5.10.0: {}
 
   js-tokens@4.0.0: {}
 

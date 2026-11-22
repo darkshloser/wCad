@@ -1,7 +1,6 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
-
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import { LOD_TOLERANCES, simplify } from '@wcad/geo-core';
@@ -10,10 +9,58 @@ import {
   buildLodGeometries,
   closeRing,
   computeBBox,
+  CURVE_STORAGE_TOLERANCE,
+  displayCoords,
   toWkbGeometry,
   wkbTypeForKind,
 } from '../src/geometryMapping.ts';
 import { decodeEwkb, encodeEwkb } from '../src/wkb.ts';
+
+describe('stored path of drawn curves (no chord "ghost line" in tiles)', () => {
+  const dist = (p: readonly number[], c: readonly number[]) => Math.hypot(p[0]! - c[0]!, p[1]! - c[1]!);
+
+  it('tessellates an arc from params, not from its two endpoint coords', () => {
+    // The Arc tool sends only the endpoints; 270° counter-clockwise from 0 to 3π/2.
+    const params = { cx: 100, cy: 200, r: 50, startAngle: 0, endAngle: (3 * Math.PI) / 2, ccw: 1 };
+    const path = displayCoords('arc', [[150, 200, 0], [100, 150, 0]], params);
+    expect(path.length).toBeGreaterThan(10);
+    for (const p of path) expect(Math.abs(dist(p, [100, 200]) - 50)).toBeLessThan(1e-9);
+    // Ends exact; the path passes through the top (90°), i.e. it follows the arc, not the chord.
+    expect(path[0]![0]).toBeCloseTo(150, 9);
+    expect(path[path.length - 1]![1]).toBeCloseTo(150, 9);
+    expect(path.some((p) => p[1]! > 249.9)).toBe(true);
+    // Every chord stays within the storage tolerance of the true arc.
+    for (let i = 1; i < path.length; i++) {
+      const mid = [(path[i - 1]![0]! + path[i]![0]!) / 2, (path[i - 1]![1]! + path[i]![1]!) / 2];
+      expect(50 - dist(mid, [100, 200])).toBeLessThanOrEqual(CURVE_STORAGE_TOLERANCE + 1e-9);
+    }
+  });
+
+  it('tessellates a full circle from params, closed', () => {
+    const path = displayCoords('circle', [[60, 0, 0]], { cx: 0, cy: 0, r: 60 });
+    expect(path.length).toBeGreaterThan(10);
+    expect(path[0]![0]).toBeCloseTo(path[path.length - 1]![0]!, 9);
+    expect(path[0]![1]).toBeCloseTo(path[path.length - 1]![1]!, 9);
+    // The path's extent matches the circle's to within the storage tolerance.
+    const [x0, y0, x1, y1] = computeBBox(path);
+    for (const [got, want] of [[x0, -60], [y0, -60], [x1, 60], [y1, 60]] as const) {
+      expect(Math.abs(got - want)).toBeLessThanOrEqual(CURVE_STORAGE_TOLERANCE);
+    }
+  });
+
+  it('honours clockwise arcs', () => {
+    const path = displayCoords('arc', [], { cx: 0, cy: 0, r: 10, startAngle: 0, endAngle: Math.PI / 2, ccw: 0 });
+    // Clockwise from 0 to 90° goes the long way round, through 270° (bottom).
+    expect(path.some((p) => p[1]! < -9.99)).toBe(true);
+  });
+
+  it('leaves other kinds, and curves without usable params, unchanged', () => {
+    const line = [[0, 0], [1, 1]];
+    expect(displayCoords('line', line, { cx: 0, cy: 0, r: 1 })).toBe(line);
+    expect(displayCoords('arc', line, { cx: 0, cy: 0, r: 0, startAngle: 0, endAngle: 1, ccw: 1 })).toBe(line);
+    expect(displayCoords('arc', line, null)).toBe(line);
+  });
+});
 
 describe('kind to geometry mapping', () => {
   it('maps CAD kinds onto the right PostGIS types', () => {
