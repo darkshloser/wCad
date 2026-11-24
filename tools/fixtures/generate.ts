@@ -1,11 +1,9 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
 /**
  * Fixture generator (IMPLEMENTATION-PLAN.md section 2).
@@ -84,12 +82,80 @@ function makeEntity(rnd: () => number, spread: number): Entity {
   return { type: 'TEXT', layer: 'ANNOTATION', x, y, height: 2.5, value: `ID-${Math.floor(rnd() * 1e6)}` };
 }
 
+// ---------------------------------------------------------------------------------- attributes
+
+const pick = <T>(rnd: () => number, list: readonly T[]): T => list[Math.floor(rnd() * list.length)]!;
+const pad = (n: number, width: number) => String(n).padStart(width, '0');
+const isoDate = (rnd: () => number, from: number, to: number) =>
+  new Date(Date.UTC(from, 0, 1) + rnd() * (Date.UTC(to, 0, 1) - Date.UTC(from, 0, 1))).toISOString().slice(0, 10);
+const round = (v: number, digits: number) => Math.round(v * 10 ** digits) / 10 ** digits;
+
+const FEATURE_CLASSES = ['parcel', 'building', 'road', 'water_pipe', 'sewer', 'power_cable', 'telecom', 'gas_pipe', 'contour', 'survey_point'];
+const MUNICIPALITIES = ['Sofia', 'Plovdiv', 'Varna', 'Burgas', 'Ruse', 'Stara Zagora', 'Pleven', 'Sliven', 'Dobrich', 'Shumen'];
+const STREETS = ['Vitosha', 'Rakovski', 'Tsar Simeon', 'Graf Ignatiev', 'Shipka', 'Oborishte', 'Hristo Botev', 'Vasil Levski', 'Aleksandrovska', 'Knyaz Boris I'];
+const MATERIALS = ['concrete', 'steel', 'PE-HD', 'PVC', 'cast iron', 'copper', 'asphalt', 'brick', 'stone', 'timber'];
+const LAND_USE = ['residential', 'commercial', 'industrial', 'agricultural', 'forest', 'transport', 'public', 'mixed'];
+const METHODS = ['GNSS RTK', 'total station', 'laser scan', 'photogrammetry', 'digitised map'];
+
+/**
+ * Forty realistic-looking attribute fields per object (cadastre, utilities, survey metadata).
+ * Synthetic throughout: owner names, emails (example.com) and phone numbers are invented, so the
+ * fixture never contains personal data while still exercising the GDPR search and erase tools.
+ */
+export function makeAttributes(rnd: () => number, index: number, layer: string, fields = 40): Record<string, unknown> {
+  const ownerNo = Math.floor(rnd() * 90_000) + 10_000;
+  const all: Record<string, unknown> = {
+    object_id: `OBJ-${pad(index + 1, 8)}`,
+    layer_code: layer,
+    feature_class: pick(rnd, FEATURE_CLASSES),
+    status: pick(rnd, ['existing', 'planned', 'under construction', 'demolished']),
+    owner_type: pick(rnd, ['state', 'municipal', 'private', 'company']),
+    owner_name: `Owner ${ownerNo}`,
+    parcel_id: `${pad(Math.floor(rnd() * 99_999), 5)}.${pad(Math.floor(rnd() * 9_999), 4)}.${pad(Math.floor(rnd() * 999), 3)}`,
+    cadastral_district: `CD-${pad(Math.floor(rnd() * 500), 3)}`,
+    municipality: pick(rnd, MUNICIPALITIES),
+    settlement: `Settlement ${Math.floor(rnd() * 300) + 1}`,
+    street: pick(rnd, STREETS),
+    street_number: String(Math.floor(rnd() * 250) + 1),
+    postal_code: String(1000 + Math.floor(rnd() * 8999)),
+    area_m2: round(rnd() * 5000, 2),
+    length_m: round(rnd() * 500, 3),
+    perimeter_m: round(rnd() * 800, 3),
+    elevation_m: round(450 + rnd() * 900, 3),
+    depth_m: round(rnd() * 4, 2),
+    material: pick(rnd, MATERIALS),
+    diameter_mm: pick(rnd, [50, 63, 90, 110, 160, 200, 250, 315, 400, 500]),
+    year_built: 1950 + Math.floor(rnd() * 76),
+    condition: 1 + Math.floor(rnd() * 5),
+    survey_date: isoDate(rnd, 2015, 2026),
+    surveyor: `Surveyor ${Math.floor(rnd() * 200) + 1}`,
+    accuracy_class: pick(rnd, ['A', 'B', 'C', 'D']),
+    survey_method: pick(rnd, METHODS),
+    crs: 'EPSG:7801',
+    source_document: `DOC-${pad(Math.floor(rnd() * 999_999), 6)}`,
+    document_date: isoDate(rnd, 2000, 2026),
+    permit_number: `PRM-${2000 + Math.floor(rnd() * 27)}-${pad(Math.floor(rnd() * 99_999), 5)}`,
+    land_use: pick(rnd, LAND_USE),
+    zoning: `Z${1 + Math.floor(rnd() * 9)}`,
+    is_public: rnd() < 0.3,
+    is_verified: rnd() < 0.7,
+    tax_value_bgn: round(rnd() * 750_000, 2),
+    notes: pick(rnd, ['', 'checked on site', 'needs re-survey', 'boundary disputed', 'imported from legacy map', 'verified by owner']),
+    contact_email: `owner${ownerNo}@example.com`,
+    contact_phone: `+359 2 ${pad(Math.floor(rnd() * 9_999_999), 7)}`,
+    last_modified: `${isoDate(rnd, 2024, 2026)}T${pad(Math.floor(rnd() * 24), 2)}:${pad(Math.floor(rnd() * 60), 2)}:00Z`,
+    revision: 1 + Math.floor(rnd() * 20),
+  };
+  return Object.fromEntries(Object.entries(all).slice(0, fields));
+}
+
 async function generateDxf(
   name: string,
   count: number,
-  opts: { blocks?: number; seed?: number; spread?: number } = {},
+  opts: { blocks?: number; seed?: number; spread?: number; attributes?: number } = {},
 ): Promise<number> {
   const rnd = mulberry32(opts.seed ?? 42);
+  const attrRnd = mulberry32((opts.seed ?? 42) ^ 0x5eed);
   const spread = opts.spread ?? 2000;
   const blockCount = opts.blocks ?? 0;
 
@@ -123,6 +189,10 @@ async function generateDxf(
         };
       } else {
         batch[i] = makeEntity(rnd, spread);
+      }
+      if (opts.attributes) {
+        // A separate generator, so adding attributes does not change the geometry of a seed.
+        batch[i]!.attributes = makeAttributes(attrRnd, written + i, batch[i]!.layer, opts.attributes);
       }
     }
     await writer.addMany(batch);
@@ -335,13 +405,15 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const entitiesArg = args.indexOf('--entities');
   const outArg = args.indexOf('--out');
+  const attributesArg = args.indexOf('--attributes');
   mkdirSync(OUT_DIR, { recursive: true });
 
   if (entitiesArg !== -1) {
     const count = Number(args[entitiesArg + 1]);
+    const attributes = attributesArg !== -1 ? Math.min(40, Number(args[attributesArg + 1]) || 40) : 0;
     const name = outArg !== -1 ? args[outArg + 1]! : `custom-${count}.dxf`;
     const started = Date.now();
-    const n = await generateDxf(name, count, { blocks: Math.min(50_000, Math.floor(count / 200)) });
+    const n = await generateDxf(name, count, { blocks: Math.min(50_000, Math.floor(count / 200)), attributes });
     console.log(`${name}: ${n.toLocaleString()} entities in ${((Date.now() - started) / 1000).toFixed(1)}s`);
     return;
   }
@@ -363,6 +435,8 @@ async function main(): Promise<void> {
   console.log('\nmedium.dxf (500k) and large.dxf (10M) are generated on demand:');
   console.log('  pnpm fixtures:generate --entities 500000  --out medium.dxf');
   console.log('  pnpm fixtures:generate --entities 10000000 --out large.dxf');
+  console.log('With 40 attribute fields per object (XDATA, application WCAD):');
+  console.log('  pnpm fixtures:generate --entities 1000000 --attributes 40 --out attributes-1m.dxf');
 }
 
 void main();

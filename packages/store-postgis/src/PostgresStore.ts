@@ -111,6 +111,78 @@ export class PostgresStore implements GeometryStore {
   }
 
   /**
+   * The working copy for an area (knowledge/performance-and-sync-spec.md, H and P).
+   *
+   * Bounded first: a count that stops at `limit + 1` decides whether the area is small enough,
+   * so the cost never grows with project size, and a zoomed-out view returns `truncated` instead
+   * of an arbitrary subset. `exclude` is an area the client already holds: objects touching it
+   * were loaded with it and are skipped. No ORDER BY — the client does not need one, and sorting
+   * would force reading every matching row before the first is returned.
+   */
+  async workingSet(
+    projectId: string,
+    bbox: BBox,
+    opts: { limit: number; exclude?: BBox },
+  ): Promise<{ truncated: boolean; elements: ElementRecord[] }> {
+    const params: unknown[] = [projectId, bbox[0], bbox[1], bbox[2], bbox[3], this.#srid];
+    let where = 'project_id = $1 AND deleted_at IS NULL AND geom && ST_MakeEnvelope($2, $3, $4, $5, $6)';
+    if (opts.exclude) {
+      params.push(opts.exclude[0], opts.exclude[1], opts.exclude[2], opts.exclude[3]);
+      where += ' AND NOT (geom && ST_MakeEnvelope($7, $8, $9, $10, $6))';
+    }
+    const limit = Math.max(0, Math.floor(opts.limit));
+    const counted = await this.#pool.query(
+      `SELECT count(*)::int AS n FROM (SELECT 1 FROM elements WHERE ${where} LIMIT ${limit + 1}) s`,
+      params,
+    );
+    if ((counted.rows[0]?.n ?? 0) > limit) return { truncated: true, elements: [] };
+    const { rows } = await this.#pool.query(
+      `SELECT id::text, project_id::text, layer_id::text, kind, srid, params, version,
+              encode(ST_AsEWKB(geom), 'hex') AS geom_hex, z_values, Box2D(geom)::text AS bbox_text
+         FROM elements WHERE ${where}`,
+      params,
+    );
+    return { truncated: false, elements: rows.map(rowToRecord) };
+  }
+
+  /**
+   * Changes after `since` (performance spec O). `reload` when the client is too far behind (the
+   * log was compacted past it), an import happened, or there are too many to apply one by one.
+   */
+  async changesSince(
+    projectId: string,
+    since: string,
+    opts: { bbox?: BBox; max?: number } = {},
+  ): Promise<{ seq: string; reload: boolean; changes: Array<{ id: string; op: 'create' | 'update' | 'delete' }> }> {
+    const head = await this.#pool.query('SELECT edit_seq::text AS seq, changes_floor::text AS floor FROM projects WHERE id = $1', [projectId]);
+    const seq = (head.rows[0]?.seq as string | undefined) ?? '0';
+    if (BigInt(since) < BigInt((head.rows[0]?.floor as string | undefined) ?? '0')) return { seq, reload: true, changes: [] };
+    if (BigInt(since) >= BigInt(seq)) return { seq, reload: false, changes: [] };
+    const max = opts.max ?? 5_000;
+    const params: unknown[] = [projectId, since, max + 1];
+    let area = '';
+    if (opts.bbox) {
+      params.push(opts.bbox[0], opts.bbox[1], opts.bbox[2], opts.bbox[3]);
+      area = ' AND (element_id IS NULL OR bbox IS NULL OR bbox && ST_MakeBox2D(ST_Point($4, $5), ST_Point($6, $7)))';
+    }
+    const { rows } = await this.#pool.query(
+      `SELECT element_id::text AS id, op FROM element_changes
+        WHERE project_id = $1 AND seq > $2 AND seq <= ${BigInt(seq)}${area}
+        ORDER BY seq LIMIT $3`,
+      params,
+    );
+    if (rows.length > max || rows.some((r) => r.id === null)) return { seq, reload: true, changes: [] };
+    // Last operation per element wins (create then delete = delete).
+    const last = new Map<string, 'create' | 'update' | 'delete'>();
+    for (const r of rows) {
+      const op = r.op === 1 ? 'create' : r.op === 3 ? 'delete' : 'update';
+      const prev = last.get(r.id as string);
+      last.set(r.id as string, prev === 'create' && op === 'update' ? 'create' : op);
+    }
+    return { seq, reload: false, changes: [...last].map(([id, op]) => ({ id, op })) };
+  }
+
+  /**
    * Bounded, proximity-ordered exact vertices (architecture doc section 6.2).
    *
    * ST_DumpPoints returns authoritative float64 vertices, never generalized or quantized
@@ -184,17 +256,28 @@ export class PostgresStore implements GeometryStore {
       const ids: string[] = [];
       const versions: number[] = [];
       const dirty: TileCoord[] = [];
+      const ops: number[] = [];
+      const boxes: number[] = [];
 
       for (const change of changes) {
         const result = await this.#applyChange(client, projectId, change);
         ids.push(result.id);
         versions.push(result.version);
         dirty.push(...result.dirtyTiles);
+        ops.push(change.op === 'create' ? 1 : change.op === 'delete' ? 3 : 2);
+        boxes.push(...(result.box ?? [Number.NaN, Number.NaN, Number.NaN, Number.NaN]));
       }
 
       await this.#markDirty(client, projectId, dirty);
+      // Change log and edit counter (performance spec O, M), in the same transaction.
+      const logged = await client.query('SELECT app_log_changes($1, $2::bigint[], $3::smallint[], $4::float8[])::text AS seq', [
+        projectId,
+        ids,
+        ops,
+        boxes,
+      ]);
       await client.query('COMMIT');
-      return { ok: true, ids, versions };
+      return { ok: true, ids, versions, seq: logged.rows[0]?.seq as string };
     } catch (err) {
       await client.query('ROLLBACK').catch(() => undefined);
       throw err;
@@ -306,7 +389,7 @@ export class PostgresStore implements GeometryStore {
     client: PoolClient,
     projectId: string,
     change: Change,
-  ): Promise<{ id: string; version: number; dirtyTiles: TileCoord[] }> {
+  ): Promise<{ id: string; version: number; dirtyTiles: TileCoord[]; box: BBox | null }> {
     if (change.op === 'delete') {
       const { rows } = await client.query(
         `UPDATE elements SET deleted_at = now(), version = version + 1
@@ -318,6 +401,7 @@ export class PostgresStore implements GeometryStore {
         id: change.id,
         version: 0,
         dirtyTiles: [...dirtyTilesForEdit(this.#scheme, before, null).tiles],
+        box: before,
       };
     }
 
@@ -353,6 +437,7 @@ export class PostgresStore implements GeometryStore {
         id: rows[0]!.id as string,
         version: 1,
         dirtyTiles: [...dirtyTilesForEdit(this.#scheme, null, encoded.bbox).tiles],
+        box: encoded.bbox,
       };
     }
 
@@ -412,6 +497,15 @@ export class PostgresStore implements GeometryStore {
       id: change.id,
       version: rows[0]!.version as number,
       dirtyTiles: [...dirtyTilesForEdit(this.#scheme, before, encoded.bbox).tiles],
+      // Old and new footprint: a client looking at either place needs to hear about the change.
+      box: before
+        ? [
+            Math.min(before[0], encoded.bbox[0]),
+            Math.min(before[1], encoded.bbox[1]),
+            Math.max(before[2], encoded.bbox[2]),
+            Math.max(before[3], encoded.bbox[3]),
+          ]
+        : encoded.bbox,
     };
   }
 

@@ -34,6 +34,29 @@ log = logging.getLogger(__name__)
 DEFAULT_SRID = int(os.environ.get("PROJECT_SRID", "32635"))
 
 
+def finish_import(conn: psycopg.Connection, project_id: int) -> None:
+    """
+    After the rows are in (knowledge/performance-and-sync-spec.md, K and O):
+
+    - logs one bulk change, so every open client reloads instead of applying millions of changes;
+    - rewrites the project's rows in map order and refreshes planner statistics. This locks the
+      project's objects while it runs, which is fine here: nobody is using a project mid-import.
+
+    Each step is best-effort: a database without migration 004 still imports.
+    """
+    for sql, what in (
+        ("SELECT wcad_log_bulk_change(%s)", "change log"),
+        ("SELECT wcad_optimize_project(%s)", "map-order optimisation"),
+    ):
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql, (project_id,))
+            conn.commit()
+        except psycopg.Error as exc:
+            conn.rollback()
+            log.warning("%s skipped for project %s: %s", what, project_id, exc)
+
+
 class ReconciliationError(RuntimeError):
     """Raised when the entities in the file do not account for the rows written."""
 
@@ -98,6 +121,7 @@ def run_import_job(conn: psycopg.Connection, queue: JobQueue, job: Job) -> dict:
         )
 
     extent = update_project_extent(conn, project_id)
+    finish_import(conn, project_id)
 
     unsupported_detail = {**report.unsupported, **{f"{k} (failed)": v for k, v in report.failed.items()}}
     queue.succeed(
@@ -131,6 +155,8 @@ def run_import_job(conn: psycopg.Connection, queue: JobQueue, job: Job) -> dict:
         "blocks": result.blocks,
         "instances": result.instances,
         "dangling_instances": result.dangling_instances,
+        "with_attributes": report.with_attributes,
+        "attribute_errors": report.attribute_errors,
         "extent": extent,
         "memory": result.memory.summary() if result.memory else None,
     }

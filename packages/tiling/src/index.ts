@@ -10,3 +10,4 @@ export * from './lod.ts';
 export * from './ranking.ts';
 export * from './quantize.ts';
 export * from './invalidation.ts';
+export * from './prepare.ts';

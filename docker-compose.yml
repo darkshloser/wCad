@@ -158,6 +158,9 @@ services:
       KEYCLOAK_CLIENT_ID: wcad-api
       KEYCLOAK_CLIENT_SECRET: ${WCAD_API_CLIENT_SECRET:-wcad-api-dev-secret}
       AUDIT_RETENTION_DAYS: ${AUDIT_RETENTION_DAYS:-365}
+      # Change log retention (performance spec O). Optional read replica for read routes (N):
+      # DATABASE_URL_REPLICA: postgres://wcad_app:...@replica:5432/wcad
+      CHANGE_RETENTION_DAYS: ${CHANGE_RETENTION_DAYS:-30}
 
   # Deployed separately from the API so heavy read traffic cannot starve edit traffic, and so
   # it can be scaled by replica count alone. Reads from a replica when one is configured.
@@ -187,6 +190,8 @@ services:
       OIDC_AUDIENCE: wcad-api
       PROJECT_SRID: ${PROJECT_SRID:-32635}
       PORT: 3001
+      # Shared with the workers: protects /admin/prepare (zoomed-out tile preparation, spec L).
+      TILES_ADMIN_SECRET: ${TILES_ADMIN_SECRET:-wcad-tiles-dev-secret}
 
   workers:
     build:
@@ -212,6 +217,7 @@ services:
       # So a finished import invalidates the tile service's cached project extents; without it a
       # freshly imported project keeps the extent it had when the service last looked.
       TILES_URL: http://tiles:3001
+      TILES_ADMIN_SECRET: ${TILES_ADMIN_SECRET:-wcad-tiles-dev-secret}
       WEB_URL: http://localhost:${WEB_PORT:-5173}
       PROJECT_SRID: ${PROJECT_SRID:-32635}
       # Applied to the restricted wcad_app role by `python -m wcad_workers.migrate`.

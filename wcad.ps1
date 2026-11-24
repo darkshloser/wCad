@@ -23,6 +23,8 @@ param(
 
     [string]$File = 'fixtures/small.dxf',
 
+    [string]$Project = '',
+
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$Rest
 )
@@ -127,6 +129,8 @@ $Tasks = [ordered]@{
     'keycloak-logs'    = 'Tail the Keycloak (sign-in) logs'
     'keycloak-reset'   = 'Re-import the Keycloak realm (deletes Keycloak users/settings, not wCAD data)'
     'tile-metrics'     = 'Show tile cache counters'
+    'optimize'         = 'Rewrite a project in map order (-Project <id>); locks it while running'
+    'prepare-tiles'    = 'Build a project''s zoomed-out tiles in the background (-Project <id>)'
     'psql'             = 'psql into the database'
     'valkey'           = 'valkey-cli against the cache'
     'shell'            = 'Shell into the tooling container'
@@ -367,6 +371,24 @@ switch ($Task.ToLowerInvariant()) {
 
     'tile-metrics' {
         Get-Json "$TilesUrl/metrics" | Format-List
+    }
+
+    'optimize' {
+        Assert-Docker
+        if ($Project -notmatch '^\d+$') { throw 'Usage: .\wcad.ps1 optimize -Project <id>   (see .\wcad.ps1 projects)' }
+        # Rewrites the project's objects in map order (performance spec K). Locks that project's
+        # objects while it runs: do it when nobody is editing the project.
+        Write-Host "Optimising project $Project (map order + statistics)..." -ForegroundColor Cyan
+        Invoke-Checked ($Compose + @('exec', 'postgis', 'psql', '-U', 'wcad', '-d', 'wcad', '-c', "SELECT wcad_optimize_project($Project)"))
+        Write-Host 'Done.' -ForegroundColor Green
+    }
+
+    'prepare-tiles' {
+        Assert-Docker
+        if ($Project -notmatch '^\d+$') { throw 'Usage: .\wcad.ps1 prepare-tiles -Project <id>' }
+        # Builds the project's zoomed-out tiles in the background (performance spec L).
+        Invoke-Checked ($Compose + @('exec', 'tiles', 'sh', '-c',
+                "node -e `"fetch('http://localhost:3001/admin/prepare?project=$Project',{method:'POST',headers:{'x-wcad-admin':process.env.TILES_ADMIN_SECRET}}).then(r=>r.text()).then(console.log)`""))
     }
 
     'psql' {

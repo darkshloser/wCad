@@ -86,6 +86,36 @@ Last updated: 2026-11-19 (authentication).
 
 ## Recent session log
 
+- 2026-11-23: DXF attributes.
+  - **Importer:** reads each entity's XDATA under application `WCAD`: group 1000 strings that join
+    into one JSON object, stored as the object's attributes. Unreadable attributes are counted and
+    skipped; the geometry is still imported.
+  - **Fixture generator:** `--attributes 40` writes 40 synthetic fields per object (no real personal
+    data). `fixtures/attributes-1m.dxf` is the 1M-object version, 1.17 GB; ezdxf audits it clean
+    and the importer's mapping reads all 1M with 40 attributes each.
+  - **Licence headers:** fixed in `tools/fixtures/*.ts`, which still had the old AGPL header.
+
+- 2026-11-23: Performance round (`knowledge/performance-and-sync-spec.md`, items B and H–P).
+  - **B:** one transaction per request; BEGIN and the identity in one round trip; rights cached 30 s.
+  - **H, P:** the working copy covers the view plus a ring. Panning inside it is free and only
+    new areas are fetched. Above 20,000 objects the map shows tiles only. Own saves no longer
+    reload the view.
+  - **I, G:** binary transfer, decoded in a Web Worker.
+  - **J:** snapping from the local index, no network.
+  - **K:** `space_key` and CLUSTER after import (`wcad.ps1 optimize`).
+  - **L:** zoomed-out tiles prepared in the background (`wcad.ps1 prepare-tiles`).
+  - **M:** versioned, immutable tile addresses.
+  - **N:** replica support, transaction-local identity everywhere.
+  - **O:** change log (migration 004) with a 30 s change check.
+  - **Measuring:** `Server-Timing` headers and status-bar load / api p95.
+  - **Also removed** the project-wide COUNT(*) that ran on every pan.
+  - **Verified in the sandbox** on PostGIS 3.6 compiled to WASM (PGlite):
+    - all migrations apply;
+    - API integration 25/25, RLS 19/19, tile access 4/4;
+    - store conformance 18/20 (the 2 MVT cases need protobuf, missing from the WASM build);
+    - unit tests 443/443.
+  - **Speed not yet measured on the real stack.**
+
 - 2026-11-20: Fixed the grey "ghost line" under drawn arcs. The Arc tool stored only its two
   endpoints as the path (the Circle tool stored one point), so tiles drew the chord. The store now
   tessellates circles and arcs from `params` (`displayCoords`, tolerance 0.01 = importer).

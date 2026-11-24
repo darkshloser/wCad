@@ -24,10 +24,10 @@ import type { PerfSnapshot } from './map/instrumentation.ts';
 import { Toolbar } from './components/Toolbar.tsx';
 import { PropertiesPanel } from './components/PropertiesPanel.tsx';
 import { CommandLine } from './components/CommandLine.tsx';
-import { StatusBar } from './components/StatusBar.tsx';
+import { type NetSnapshot, StatusBar } from './components/StatusBar.tsx';
 import { TopBar } from './shell/TopBar.tsx';
 import { MembersPanel } from './shell/MembersPanel.tsx';
-import type { Api, Me, ProjectDetail } from './auth/api.ts';
+import { type Api, type Me, type ProjectDetail, apiTimings } from './auth/api.ts';
 import type { AuthSession } from './auth/oidc.ts';
 import { RemoteStore } from './auth/RemoteStore.ts';
 
@@ -95,6 +95,7 @@ export function App({ project, api, session, me, onSwitchProject }: AppProps) {
   const [count, setCount] = useState(0);
   const [lastPoint, setLastPoint] = useState<Coord3 | null>(null);
   const [perf, setPerf] = useState<PerfSnapshot | null>(null);
+  const [net, setNet] = useState<NetSnapshot | null>(null);
 
   useEffect(() => {
     if (!mapRef.current) return;
@@ -120,7 +121,9 @@ export function App({ project, api, session, me, onSwitchProject }: AppProps) {
           setProperties((p) => (p && ids.includes(p.id) ? null : p));
         },
         onRequestTool: setTool,
-        onElementsChanged: () => void store.count().then(setCount).catch(() => undefined),
+        // Objects in the working copy. Not a project-wide count: COUNT(*) over a 10M-object
+        // project on every pan was itself a slow query (performance spec H).
+        onElementsChanged: () => setCount(engineRef.current?.workingCount ?? 0),
         onStatus: setStatus,
         onSnapState: (state) => {
           setSnapLabel(state.label);
@@ -130,6 +133,7 @@ export function App({ project, api, session, me, onSwitchProject }: AppProps) {
       TILE_SERVICE_URL && project.tiling
         ? { tileServiceUrl: TILE_SERVICE_URL, projectExtent: project.tiling.extent, getToken: () => session.accessToken() }
         : undefined,
+      project.editSeq !== undefined ? { editSeq: project.editSeq } : {},
     );
     engineRef.current = engine;
     engine.setReadOnly(!canEdit);
@@ -141,6 +145,7 @@ export function App({ project, api, session, me, onSwitchProject }: AppProps) {
 
     return () => {
       engine.dispose();
+      store.dispose();
       engineRef.current = null;
     };
     // One map per project. The CRS belongs to the project, so it cannot change underneath.
@@ -158,7 +163,11 @@ export function App({ project, api, session, me, onSwitchProject }: AppProps) {
 
   // Polled rather than pushed: a state update per frame would itself cost frames.
   useEffect(() => {
-    const id = window.setInterval(() => setPerf(engineRef.current?.perfSnapshot() ?? null), 1000);
+    const id = window.setInterval(() => {
+      const engine = engineRef.current;
+      setPerf(engine ? engine.perfSnapshot() : null);
+      setNet(engine ? { lastLoad: engine.lastLoad, apiP95Ms: apiTimings.p95(), apiCalls: apiTimings.count, tooMany: engine.tooManyInView } : null);
+    }, 1000);
     return () => window.clearInterval(id);
   }, []);
 
@@ -331,6 +340,7 @@ export function App({ project, api, session, me, onSwitchProject }: AppProps) {
         selectedCount={selectedCount}
         snapLabel={snapLabel}
         perf={view.showPerf ? perf : null}
+        net={view.showPerf ? net : null}
       />
     </div>
   );

@@ -1,7 +1,7 @@
 // wCAD — CAD/GIS Web Application
 // Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
 // SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { GenericContainer, type StartedTestContainer, Wait } from 'testcontainers';
@@ -46,6 +46,11 @@ beforeAll(async () => {
 
   const schema = readFileSync(join(process.cwd(), 'docker/postgis/init.sql'), 'utf-8');
   await pool.query(schema);
+  // Migrations too, as in a deployment: commit writes the change log (migration 004).
+  const dir = join(process.cwd(), 'docker/postgis/migrations');
+  for (const f of readdirSync(dir).filter((n) => n.endsWith('.sql')).sort()) {
+    await pool.query(readFileSync(join(dir, f), 'utf-8'));
+  }
 }, 180_000);
 
 afterAll(async () => {

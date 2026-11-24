@@ -41,7 +41,7 @@ let ip = 0;
 async function call(who: string | null, method: string, path: string, body?: unknown): Promise<ApiResponse> {
   return handle({
     method,
-    path,
+    path: path.split('?')[0]!,
     params: {},
     query: new URLSearchParams(path.split('?')[1] ?? ''),
     headers: who ? { authorization: `Bearer ${who}` } : {},
@@ -169,6 +169,87 @@ describe('objects', () => {
     const change = { op: 'create', element: { layerId: 'default', kind: 'point', crs: 'EPSG:7801', coords: [[1, 2, 0]] } };
     expect((await call('viewer', 'POST', `/projects/${P}/commit`, { changes: [change] })).status).toBe(403);
     expect((await call('outsider', 'POST', `/projects/${P}/commit`, { changes: [change] })).status).toBe(404);
+  });
+});
+
+describe('working copy and change log (performance-and-sync spec)', () => {
+  const point = (x: number, y: number) => ({ op: 'create', element: { layerId: 'default', kind: 'point', crs: 'EPSG:7801', coords: [[x, y, 0]] } });
+  let first = '';
+
+  it('a commit returns the edit counter and is logged as a change (O)', async () => {
+    const before = b(await call('owner', 'GET', `/projects/${P}`)).editSeq as string;
+    const r = await call('editor', 'POST', `/projects/${P}/commit`, { changes: [point(500_000, 4_650_000), point(500_010, 4_650_000)] });
+    expect(r.status).toBe(200);
+    expect(BigInt(b(r).seq)).toBe(BigInt(before) + 2n);
+    first = b(r).ids[0];
+    const changes = b(await call('viewer', 'GET', `/projects/${P}/changes?since=${before}`));
+    expect(changes).toMatchObject({ reload: false, seq: b(r).seq });
+    expect(changes.changes).toEqual(b(r).ids.map((id: string) => ({ id, op: 'create' })));
+    // Only changes inside the asked area.
+    const far = b(await call('viewer', 'GET', `/projects/${P}/changes?since=${before}&bbox=0,0,1,1`));
+    expect(far.changes).toEqual([]);
+    expect((await call('outsider', 'GET', `/projects/${P}/changes?since=0`)).status).toBe(404);
+  });
+
+  it('loads an area, or reports it as too dense instead of a subset (H)', async () => {
+    const area = [499_000, 4_649_000, 501_000, 4_651_000];
+    const all = b(await call('viewer', 'POST', `/projects/${P}/working-set`, { bbox: area }));
+    expect(all.truncated).toBe(false);
+    expect(all.elements.length).toBeGreaterThanOrEqual(2);
+    const dense = b(await call('viewer', 'POST', `/projects/${P}/working-set`, { bbox: area, limit: 1 }));
+    expect(dense).toEqual({ truncated: true, elements: [] });
+  });
+
+  it('skips objects in an area the client already holds (P)', async () => {
+    const r = b(await call('viewer', 'POST', `/projects/${P}/working-set`, {
+      bbox: [499_000, 4_649_000, 501_000, 4_651_000],
+      exclude: [499_999, 4_649_999, 500_001, 4_650_001],
+    }));
+    expect(r.elements.map((e: any) => e.id)).not.toContain(first);
+  });
+
+  it('answers in the binary format when asked (I)', async () => {
+    const r = await handle({
+      method: 'POST',
+      path: `/projects/${P}/working-set`,
+      params: {},
+      query: new URLSearchParams(),
+      headers: { authorization: 'Bearer viewer', accept: 'application/vnd.wcad.elements' },
+      body: { bbox: [499_000, 4_649_000, 501_000, 4_651_000] },
+      ip: '10.9.9.9',
+    });
+    expect(r.contentType).toBe('application/vnd.wcad.elements');
+    const { decodeElements } = await import('@wcad/store-contract');
+    const batch = decodeElements(r.body as Uint8Array);
+    expect(batch.elements.find((e) => e.id === first)?.coords[0]).toEqual([500_000, 4_650_000, 0]);
+  });
+
+  it('deletes are logged, and a client too far behind is told to reload', async () => {
+    const seq = b(await call('owner', 'GET', `/projects/${P}`)).editSeq as string;
+    const del = await call('editor', 'POST', `/projects/${P}/commit`, { changes: [{ op: 'delete', id: first, baseVersion: 1 }] });
+    expect(del.status).toBe(200);
+    expect(b(await call('viewer', 'GET', `/projects/${P}/changes?since=${seq}`)).changes).toEqual([{ id: first, op: 'delete' }]);
+    await db.owner.query('UPDATE projects SET changes_floor = edit_seq WHERE id = $1', [P]);
+    expect(b(await call('viewer', 'GET', `/projects/${P}/changes?since=${seq}`)).reload).toBe(true);
+    await db.owner.query('UPDATE projects SET changes_floor = 0 WHERE id = $1', [P]);
+  });
+
+  it('stores a map-order key for every object (K)', async () => {
+    const r = await db.owner.query('SELECT count(*)::int AS n, count(space_key)::int AS k FROM elements WHERE project_id = $1', [P]);
+    expect(r.rows[0].k).toBe(r.rows[0].n);
+    await db.owner.query('SELECT wcad_optimize_project($1)', [P]);
+  });
+
+  it('the tile-preparation identity reads geometry of every project, never attributes (L)', async () => {
+    const c = await db.app.connect();
+    try {
+      await c.query("BEGIN READ ONLY; SELECT set_config('app.service', 'tile-prep', true)");
+      expect((await c.query('SELECT count(*)::int AS n FROM elements WHERE project_id = $1', [P])).rows[0].n).toBeGreaterThan(0);
+      await expect(c.query('SELECT metadata FROM elements LIMIT 1')).rejects.toThrow(/permission denied/);
+    } finally {
+      await c.query('ROLLBACK').catch(() => undefined);
+      c.release();
+    }
   });
 });
 

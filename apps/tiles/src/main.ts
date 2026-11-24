@@ -11,8 +11,9 @@ import { createServer, type ServerResponse } from 'node:http';
 import Redis from 'ioredis';
 import { Pool } from 'pg';
 import { PostgresStore, fallbackExtentFromEnv } from '@wcad/store-postgis';
-import { type UserContext, createTokenVerifier, userScopedPool } from '@wcad/access';
-import { type TileScheme, isInPyramid, tileKey } from '@wcad/tiling';
+import type { BBox } from '@wcad/geo-core';
+import { type UserContext, createTokenVerifier, tilePrepPool, userScopedPool } from '@wcad/access';
+import { type TileScheme, isInPyramid, isPrepared, preparedLevels, tileKey } from '@wcad/tiling';
 import { TileCache } from './cache.ts';
 import { ProjectRegistry } from './projects.ts';
 import { TileAccess, TileAccessError } from './access.ts';
@@ -61,23 +62,58 @@ const db = () => {
 };
 const valkey = new Redis(VALKEY_URL, { lazyConnect: true, maxRetriesPerRequest: 1 });
 const registry = new ProjectRegistry(pool, FALLBACK_EXTENT);
+/** Builds tiles for background refresh and preparation (performance spec L) — never for a user. */
+const prepDb = tilePrepPool(pool);
+/** Protects /admin/prepare; unset = the endpoint is disabled. */
+const ADMIN_SECRET = process.env['TILES_ADMIN_SECRET'] ?? '';
+
+async function renderKey(key: string, scoped: ReturnType<typeof db>): Promise<Uint8Array> {
+  const parsed = parseKey(key);
+  if (!parsed) return new Uint8Array(0);
+  const project = await registry.get(parsed.projectId, scoped);
+  if (!project) return new Uint8Array(0);
+  const store = new PostgresStore(scoped, project.scheme, project.info.srid);
+  return store.renderTile(parsed.projectId, parsed.tile, parsed.layerIds ? { layerIds: parsed.layerIds } : {});
+}
 
 const cache = new TileCache(new ValkeyTier(valkey), new FilesystemTier(TILE_CACHE_PATH), {
-  async generate(key) {
-    const parsed = parseKey(key);
-    if (!parsed) return new Uint8Array(0);
-    const scoped = db();
-    const project = await registry.get(parsed.projectId, scoped);
-    if (!project) return new Uint8Array(0);
-
-    const store = new PostgresStore(scoped, project.scheme, project.info.srid);
-    return store.renderTile(
-      parsed.projectId,
-      parsed.tile,
-      parsed.layerIds ? { layerIds: parsed.layerIds } : {},
-    );
-  },
+  generate: (key) => renderKey(key, db()),
 });
+
+/**
+ * Background rebuilds, one at a time so preparation never competes with viewers for the
+ * database. Keys already queued are not queued twice.
+ */
+const backgroundQueue = new Set<string>();
+let backgroundRunning = false;
+function refreshInBackground(keys: readonly string[]): void {
+  for (const k of keys) backgroundQueue.add(k);
+  if (backgroundRunning) return;
+  backgroundRunning = true;
+  void (async () => {
+    while (backgroundQueue.size > 0) {
+      const key = backgroundQueue.values().next().value as string;
+      backgroundQueue.delete(key);
+      try {
+        await cache.refresh(key, (k) => renderKey(k, prepDb));
+      } catch (err) {
+        console.warn(`[tiles] background rebuild of ${key} failed: ${(err as Error).message}`);
+        await cache.invalidate(key); // fall back to rebuilding on the next request
+      }
+    }
+    backgroundRunning = false;
+  })();
+}
+
+/** Queues every prepared-level tile of a project (after an import, or on demand). */
+async function prepareProject(projectId: string): Promise<number> {
+  registry.invalidate(projectId);
+  const project = await registry.get(projectId, prepDb);
+  if (!project) return 0;
+  const levels = preparedLevels(project.scheme, project.info.extent);
+  refreshInBackground(levels.tiles.map((t) => tileKey(projectId, t)));
+  return levels.tiles.length;
+}
 
 const TILE_ROUTE = /^\/tiles\/([^/]+)\/(\d+)\/(\d+)\/(\d+)\.mvt$/;
 
@@ -87,6 +123,7 @@ const server = createServer(async (req, res) => {
 
   // CORS: only the wCAD web app, which sends the user's token in the Authorization header.
   res.setHeader('access-control-allow-origin', WEB_ORIGIN);
+  res.setHeader('access-control-expose-headers', 'server-timing');
   res.setHeader('vary', 'origin');
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -118,6 +155,16 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { status: 'project cache cleared' });
     }
 
+    // Prepares a project's zoomed-out tiles in the background (performance spec L). Called by the
+    // workers after an import; protected by a shared secret because it is expensive.
+    if (url.pathname === '/admin/prepare') {
+      if (!ADMIN_SECRET || req.headers['x-wcad-admin'] !== ADMIN_SECRET) return json(res, 404, { error: 'Not found' });
+      const projectId = url.searchParams.get('project') ?? '';
+      if (!/^\d{1,18}$/.test(projectId)) return json(res, 400, { error: 'project must be a project id' });
+      const queued = await prepareProject(projectId);
+      return json(res, 202, { status: 'preparing', project: projectId, tiles: queued });
+    }
+
     const match = TILE_ROUTE.exec(url.pathname);
     if (!match) return json(res, 404, { error: 'Not found' });
 
@@ -143,9 +190,10 @@ const server = createServer(async (req, res) => {
       });
     }
 
-    // Evict anything the write path marked dirty before serving, so an edit is never served
-    // stale. Rebuild stays lazy — this only removes entries.
-    await drainDirty(projectId, project.info.srid, project.scheme);
+    // Act on anything the write path marked dirty before serving, so an edit is never served
+    // stale: detailed tiles are evicted (rebuilt lazily), prepared zoomed-out tiles are rebuilt in
+    // the background while the old copy is still served (performance spec L).
+    await drainDirty(projectId, project.info.srid, project.scheme, project.info.extent);
 
     const key = tileKey(projectId, tile, layerIds);
     const before = cache.stats.hotHits + cache.stats.coldHits;
@@ -154,10 +202,17 @@ const server = createServer(async (req, res) => {
     const elapsed = performance.now() - started;
 
     // Private: a tile is only for users with access to the project. Never cache in shared proxies.
-    // no-cache + ETag: the browser keeps the tile but asks every time, and gets a 304 when nothing
-    // changed. A max-age let a reload show a deleted or moved object for minutes after an edit.
+    // With a version (`?v=` = the project's edit counter when it was opened, performance spec M)
+    // the address changes whenever the project does, so the browser may keep the tile forever and
+    // reopening an unchanged project costs no tile requests. Without one: revalidate every time
+    // (ETag, 304), so a reload never shows an edited or deleted object's old shape.
+    const versioned = /^\d{1,18}$/.test(url.searchParams.get('v') ?? '');
     const etag = `"${createHash('sha1').update(body).digest('base64url')}"`;
-    const cacheHeaders = { 'cache-control': 'private, no-cache', etag };
+    const cacheHeaders = {
+      'cache-control': versioned ? 'private, max-age=31536000, immutable' : 'private, no-cache',
+      etag,
+      'server-timing': `total;dur=${elapsed.toFixed(1)}, cache;desc=${wasHit ? 'hit' : 'miss'}`,
+    };
     if (req.headers['if-none-match'] === etag) {
       res.writeHead(304, cacheHeaders);
       return res.end();
@@ -183,7 +238,7 @@ const server = createServer(async (req, res) => {
 const dirtyDrainedAt = new Map<string, number>();
 
 /** Throttled: draining on every tile request would hammer the write table during a pan. */
-async function drainDirty(projectId: string, srid: number, scheme: TileScheme): Promise<void> {
+async function drainDirty(projectId: string, srid: number, scheme: TileScheme, extent: BBox): Promise<void> {
   const last = dirtyDrainedAt.get(projectId) ?? 0;
   if (Date.now() - last < 250) return;
   dirtyDrainedAt.set(projectId, Date.now());
@@ -191,7 +246,11 @@ async function drainDirty(projectId: string, srid: number, scheme: TileScheme): 
   const store = new PostgresStore(db(), scheme, srid);
   const tiles = await store.takeDirtyTiles(projectId, 2000);
   if (tiles.length === 0) return;
-  await cache.invalidateMany(tiles.map((t) => tileKey(projectId, t)));
+  const levels = preparedLevels(scheme, extent);
+  const prepared = tiles.filter((t) => isPrepared(levels, t));
+  const detailed = tiles.filter((t) => !isPrepared(levels, t));
+  await cache.invalidateMany(detailed.map((t) => tileKey(projectId, t)));
+  refreshInBackground(prepared.map((t) => tileKey(projectId, t)));
 }
 
 export function parseKey(

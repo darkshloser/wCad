@@ -25,7 +25,10 @@ export interface ApiRequest {
 
 export interface ApiResponse {
   readonly status: number;
+  /** JSON-serialisable, or raw bytes when `contentType` is set. */
   readonly body?: unknown;
+  /** Set for non-JSON bodies (the binary element format); `body` is then a Uint8Array. */
+  readonly contentType?: string;
 }
 
 export type Handler = (req: ApiRequest) => Promise<ApiResponse>;

@@ -29,7 +29,9 @@ import {
   defaultRegistry,
   tessellate,
 } from '@wcad/geo-core';
-import type { Change, ElementRecord, GeometryStore } from '@wcad/store-contract';
+import type { BBox } from '@wcad/geo-core';
+import { type Change, type ElementRecord, type GeometryStore, WORKING_SET_LIMIT } from '@wcad/store-contract';
+import { type Coverage, type LoadStats, intersects, isWorkingSetSource, nextLoad } from './workingSetPlan.ts';
 import { type TileScheme, createTileScheme } from '@wcad/tiling';
 import { createBackdropLayer } from './backdrop.ts';
 import { PerfMonitor, type PerfSnapshot } from './instrumentation.ts';
@@ -95,6 +97,11 @@ export interface EngineEvents {
   onStatus(message: string): void;
   /** Snapping on/off and the status-bar text (snapping spec §5, §8). */
   onSnapState(state: SnapState): void;
+}
+
+export interface EngineOptions {
+  /** The project's edit counter when opened: tile version (spec M) and change-check start (O). */
+  readonly editSeq?: string;
 }
 
 export interface SnapState {
@@ -257,6 +264,15 @@ export class CadEngine {
   #basemap: TileLayer<OSM>;
   #perf = new PerfMonitor();
   #scheme: TileScheme | null = null;
+  /** Working copy (performance spec H, P): what is loaded, and the records behind the features. */
+  #coverage: Coverage = { kind: 'none' };
+  readonly #records = new Map<string, ElementRecord>();
+  #loadSeq = 0;
+  #lastLoad: LoadStats | null = null;
+  /** The project's edit counter as far as this client has applied changes (spec O); null = unknown. */
+  #editSeq: string | null = null;
+  #changeTimer: number | null = null;
+  #polling = false;
 
   // Explicit fields, not constructor parameter properties. Vite's esbuild handles parameter
   // properties, but the rest of the codebase runs under `node --experimental-strip-types`, which
@@ -273,11 +289,13 @@ export class CadEngine {
     crsCode: string,
     events: EngineEvents,
     backdrop?: BackdropConfig,
+    options: EngineOptions = {},
   ) {
     this.#store = store;
     this.#projectId = projectId;
     this.#crsCode = crsCode;
     this.#events = events;
+    this.#editSeq = options.editSeq ?? null;
     registerProjections();
 
     this.#basemap = new TileLayer({ source: new OSM(), visible: false, opacity: 0.6 });
@@ -311,6 +329,7 @@ export class CadEngine {
           scheme: this.#scheme,
           projectId: this.#projectId,
           tileServiceUrl: backdrop.tileServiceUrl,
+          ...(options.editSeq !== undefined ? { version: options.editSeq } : {}),
           ...(backdrop.getToken ? { getToken: backdrop.getToken } : {}),
           onTileLoad: (ms) => this.#perf.recordTileLoad(ms),
           onTileError: (e) => {
@@ -369,7 +388,7 @@ export class CadEngine {
 
     this.#map.on('pointermove', this.#onPointerMove);
     this.#map.on('click', this.#onClick);
-    this.#map.on('moveend', () => void this.#reloadViewport());
+    this.#map.on('moveend', () => void this.#syncViewport());
     const viewport = this.#map.getViewport();
     viewport.addEventListener('contextmenu', this.#onContextMenu);
     viewport.addEventListener('pointerdown', this.#onViewportDown);
@@ -380,7 +399,23 @@ export class CadEngine {
 
     this.setTool(DEFAULT_TOOL);
     this.#emitSnapState();
-    void this.#reloadViewport();
+    void this.#syncViewport();
+    this.#startChangePolling();
+  }
+
+  /** The last working-copy load, for the status bar (performance spec §1). */
+  get lastLoad(): LoadStats | null {
+    return this.#lastLoad;
+  }
+
+  /** Objects currently held in the working copy. */
+  get workingCount(): number {
+    return this.#records.size;
+  }
+
+  /** True when the view holds more objects than the working copy may (spec H). */
+  get tooManyInView(): boolean {
+    return this.#coverage.kind === 'too-many';
   }
 
   get map(): OlMap {
@@ -522,7 +557,10 @@ export class CadEngine {
       this.#events.onStatus('Your role in this project is read-only.');
       return 0;
     }
-    const records = await this.#store.getExact([...ids]);
+    // Versions come from the working copy; only objects not held locally are asked for.
+    const local = ids.map((id) => this.#records.get(id)).filter((r): r is ElementRecord => r !== undefined);
+    const missing = ids.filter((id) => !this.#records.has(id));
+    const records = missing.length ? [...local, ...(await this.#store.getExact(missing))] : local;
     if (records.length === 0) return 0;
     const res = await this.#store.commit(
       this.#projectId,
@@ -537,7 +575,7 @@ export class CadEngine {
     const remaining = new Set(this.#selectedIds);
     for (const id of deleted) remaining.delete(id);
     this.#setSelection(remaining);
-    await this.#reloadViewport();
+    this.#applyOwnCommit([], deleted, res.seq, deleted.length);
     this.#events.onElementsDeleted(deleted);
     this.#events.onStatus(`${deleted.length} object${deleted.length === 1 ? '' : 's'} deleted.`);
     return deleted.length;
@@ -588,6 +626,8 @@ export class CadEngine {
 
   dispose(): void {
     this.#perf.stop();
+    if (this.#changeTimer !== null) window.clearInterval(this.#changeTimer);
+    this.#loadSeq++;
     document.removeEventListener('keydown', this.#onKeyDown);
     document.removeEventListener('keyup', this.#onKeyUp);
     window.removeEventListener('blur', this.#onWindowBlur);
@@ -895,11 +935,28 @@ export class CadEngine {
   }
 
   async #fetchSnapCandidates(at: [number, number], res: number): Promise<void> {
+    const r = CACHE_RADIUS_PX * res;
+    const window: [number, number, number, number] = [at[0] - r, at[1] - r, at[0] + r, at[1] + r];
+    // Performance spec J: from the working copy's own spatial index, synchronously, no request.
+    // Too many objects in view (H): no working copy, so nothing to snap to.
+    if (isWorkingSetSource(this.#store)) {
+      ++this.#snapFetchSeq;
+      this.#snapFetching = false;
+      const geoms: SnapGeom[] = [];
+      if (this.#coverage.kind === 'loaded') {
+        for (const f of this.#workingSource.getFeaturesInExtent(window)) {
+          const rec = this.#records.get(f.get('elementId') as string);
+          const g = rec ? snapGeomFrom(rec) : null;
+          if (g) geoms.push(g);
+        }
+      }
+      this.#snapCache = { window, geoms };
+      this.#refreshSnapAtCursor();
+      return;
+    }
     const seq = ++this.#snapFetchSeq;
     this.#snapFetching = true;
     try {
-      const r = CACHE_RADIUS_PX * res;
-      const window: [number, number, number, number] = [at[0] - r, at[1] - r, at[0] + r, at[1] + r];
       // Whole exact geometry, not just vertices: Midpoint, Intersection, Perpendicular and Nearest
       // all need segments and true curves.
       const records = await this.#store.queryBBox(this.#projectId, window);
@@ -1068,28 +1125,27 @@ export class CadEngine {
   }
 
   async #persistLineSegment(from: readonly [number, number], to: readonly [number, number]): Promise<void> {
-    const res = await this.#store.commit(this.#projectId, [
-      {
-        op: 'create',
-        element: {
-          projectId: this.#projectId,
-          layerId: 'default',
-          kind: 'line',
-          crs: this.#crsCode,
-          coords: [
-            [from[0], from[1], 0],
-            [to[0], to[1], 0],
-          ],
-        },
+    const change: Change & { op: 'create' } = {
+      op: 'create',
+      element: {
+        projectId: this.#projectId,
+        layerId: 'default',
+        kind: 'line',
+        crs: this.#crsCode,
+        coords: [
+          [from[0], from[1], 0],
+          [to[0], to[1], 0],
+        ],
       },
-    ]);
+    };
+    const res = await this.#store.commit(this.#projectId, [change]);
     if (!res.ok || !res.ids[0]) {
       this.#lineChain = segmentRejected(this.#lineChain, from, to);
       this.#events.onStatus('Line segment rejected by the store.');
       return;
     }
     this.#lineChain = segmentStored(this.#lineChain, from, to, res.ids[0]);
-    await this.#reloadViewport();
+    this.#applyOwnCommit([this.#localRecord(res.ids[0], res.versions[0] ?? 1, change)], [], res.seq, 1);
     // Only while the chain is still going: a save finishing after Enter must not overwrite the
     // "Line ended" message.
     if (this.#tool === 'line' && chainActive(this.#lineChain)) {
@@ -1113,9 +1169,12 @@ export class CadEngine {
       return;
     }
     if (u.kind !== 'delete-segment') return;
-    const [rec] = await this.#store.getExact([u.id]);
-    if (rec) await this.#store.commit(this.#projectId, [{ op: 'delete', id: rec.id, baseVersion: rec.version }]);
-    await this.#reloadViewport();
+    const rec = this.#records.get(u.id) ?? (await this.#store.getExact([u.id]))[0];
+    if (rec) {
+      const res = await this.#store.commit(this.#projectId, [{ op: 'delete', id: rec.id, baseVersion: rec.version }]);
+      if (res.ok) this.#applyOwnCommit([], [rec.id], res.seq, 1);
+      else await this.#reloadViewport();
+    }
     this.#events.onStatus('Last segment removed. Click the next point, or Backspace again.');
   }
 
@@ -1204,7 +1263,7 @@ export class CadEngine {
   async #persistArc(arc: Arc): Promise<void> {
     const tolerance = this.#displayTolerance();
     const pts = tessellate(arc, tolerance);
-    const change: Change = {
+    const change: Change & { op: 'create' } = {
       op: 'create',
       element: {
         projectId: this.#projectId,
@@ -1226,11 +1285,11 @@ export class CadEngine {
       },
     };
     const res = await this.#store.commit(this.#projectId, [change]);
-    if (!res.ok) {
+    if (!res.ok || !res.ids[0]) {
       this.#events.onStatus('Arc commit rejected.');
       return;
     }
-    await this.#reloadViewport();
+    this.#applyOwnCommit([this.#localRecord(res.ids[0], res.versions[0] ?? 1, change)], [], res.seq, 1);
     this.#events.onStatus(`Arc created (r = ${arc.radius.toFixed(3)}). ${TOOL_GUIDE.arc3}`);
   }
 
@@ -1273,24 +1332,23 @@ export class CadEngine {
       return;
     }
 
-    const res = await this.#store.commit(this.#projectId, [
-      {
-        op: 'create',
-        element: {
-          projectId: this.#projectId,
-          layerId: 'default',
-          kind,
-          crs: this.#crsCode,
-          coords,
-          ...(params ? { params } : {}),
-        },
+    const change: Change & { op: 'create' } = {
+      op: 'create',
+      element: {
+        projectId: this.#projectId,
+        layerId: 'default',
+        kind,
+        crs: this.#crsCode,
+        coords,
+        ...(params ? { params } : {}),
       },
-    ]);
-    if (!res.ok) {
+    };
+    const res = await this.#store.commit(this.#projectId, [change]);
+    if (!res.ok || !res.ids[0]) {
       this.#events.onStatus('Commit rejected.');
       return;
     }
-    await this.#reloadViewport();
+    this.#applyOwnCommit([this.#localRecord(res.ids[0], res.versions[0] ?? 1, change)], [], res.seq, 1);
     this.#events.onStatus(`${describeKind(kind)} created. ${TOOL_GUIDE[this.#tool]}`);
   }
 
@@ -1300,28 +1358,230 @@ export class CadEngine {
     return Math.max(res * 0.5, 1e-6);
   }
 
-  /**
-   * Rebuilds the working set for the current view. It never touches the selection: selection is
-   * held by id, so objects keep their highlight across pans and zooms (spec §6).
-   */
+  #viewExtent(): BBox {
+    const e = this.#map.getView().calculateExtent(this.#map.getSize() ?? [800, 600]);
+    return [e[0]!, e[1]!, e[2]!, e[3]!];
+  }
+
+  /** Forgets what is loaded and loads the view again (after a conflict, or on request). */
   async #reloadViewport(): Promise<void> {
-    const extent = this.#map.getView().calculateExtent(this.#map.getSize() ?? [800, 600]);
-    const records = await this.#store.queryBBox(this.#projectId, [
-      extent[0]!,
-      extent[1]!,
-      extent[2]!,
-      extent[3]!,
-    ]);
-    this.#workingSource.clear();
-    const tolerance = this.#displayTolerance();
-    for (const rec of records) {
-      const feature = toFeature(rec, tolerance);
-      if (feature) this.#workingSource.addFeature(feature);
+    this.#coverage = { kind: 'none' };
+    await this.#syncViewport();
+  }
+
+  /**
+   * Keeps the working copy covering the view (knowledge/performance-and-sync-spec.md, H and P).
+   * Inside the loaded area this costs nothing; leaving it fetches only objects not yet held; an
+   * area with more than WORKING_SET_LIMIT objects leaves the map on tiles only. It never touches
+   * the selection: selection is held by id, so highlights survive pans and zooms (selection §6).
+   */
+  async #syncViewport(): Promise<void> {
+    const view = this.#viewExtent();
+    const store = this.#store;
+    if (!isWorkingSetSource(store)) {
+      // Stores without a working-set endpoint (the in-memory store): the whole view each time.
+      const records = await store.queryBBox(this.#projectId, view);
+      this.#replaceWorking(records);
+      this.#coverage = { kind: 'loaded', area: view };
+      this.#afterWorkingChange();
+      return;
     }
-    // New, deleted or moved-into-view objects, or a new zoom: cached snap candidates are stale.
+
+    const step = nextLoad(this.#coverage, view);
+    if (step.kind === 'none') {
+      this.#retessellateIfZoomed();
+      return;
+    }
+    const seq = ++this.#loadSeq;
+    try {
+      let area = step.area;
+      let exclude = step.exclude;
+      const held = exclude ? this.#countTouching(area) : 0;
+      let r = await store.workingSet(area, { exclude, limit: Math.max(0, WORKING_SET_LIMIT - held) });
+      if (seq !== this.#loadSeq) return;
+      if (r.truncated && step.fallback) {
+        area = step.fallback;
+        exclude = null;
+        r = await store.workingSet(area, { limit: WORKING_SET_LIMIT });
+        if (seq !== this.#loadSeq) return;
+      }
+      if (r.stats) this.#lastLoad = r.stats;
+      if (r.truncated) {
+        this.#replaceWorking([]);
+        this.#coverage = { kind: 'too-many', area: view };
+        this.#afterWorkingChange();
+        this.#events.onStatus(
+          `Zoom in to select, snap or edit (more than ${WORKING_SET_LIMIT.toLocaleString('en')} objects in view).`,
+        );
+        return;
+      }
+      if (exclude) {
+        this.#pruneOutside(area);
+        this.#addWorking(r.elements);
+      } else {
+        this.#replaceWorking(r.elements);
+      }
+      const wasTooMany = this.#coverage.kind === 'too-many';
+      this.#coverage = { kind: 'loaded', area };
+      this.#afterWorkingChange();
+      if (wasTooMany) this.#events.onStatus(TOOL_GUIDE[this.#tool]);
+    } catch (err) {
+      if (seq === this.#loadSeq) this.#events.onStatus(`Could not load objects: ${(err as Error).message}`);
+    }
+  }
+
+  #toleranceAtLoad = 0;
+
+  #replaceWorking(records: readonly ElementRecord[]): void {
+    this.#workingSource.clear();
+    this.#records.clear();
+    this.#addWorking(records);
+  }
+
+  /** Adds or replaces records (by id) in the working copy. */
+  #addWorking(records: readonly ElementRecord[]): void {
+    const tolerance = this.#displayTolerance();
+    this.#toleranceAtLoad = tolerance;
+    const features: Feature[] = [];
+    for (const rec of records) {
+      const old = this.#workingSource.getFeatureById(rec.id);
+      if (old) this.#workingSource.removeFeature(old as Feature);
+      const feature = toFeature(rec, tolerance);
+      if (!feature) continue;
+      feature.setId(rec.id);
+      this.#records.set(rec.id, rec);
+      features.push(feature);
+    }
+    // One batched add: OpenLayers rebuilds its spatial index once instead of per feature.
+    this.#workingSource.addFeatures(features);
+  }
+
+  #removeWorking(ids: Iterable<string>): void {
+    for (const id of ids) {
+      const f = this.#workingSource.getFeatureById(id);
+      if (f) this.#workingSource.removeFeature(f as Feature);
+      this.#records.delete(id);
+    }
+  }
+
+  /** Drops objects that no longer touch the loaded area. */
+  #pruneOutside(area: BBox): void {
+    const gone: string[] = [];
+    for (const [id, rec] of this.#records) if (!intersects(rec.bbox, area)) gone.push(id);
+    this.#removeWorking(gone);
+  }
+
+  #countTouching(area: BBox): number {
+    let n = 0;
+    for (const rec of this.#records.values()) if (intersects(rec.bbox, area)) n++;
+    return n;
+  }
+
+  #afterWorkingChange(): void {
+    // New, deleted or moved-into-view objects: cached snap candidates are stale.
     this.#invalidateSnapCache();
     this.#events.onElementsChanged();
   }
+
+  /**
+   * Arcs are tessellated for the zoom they were loaded at; zooming in far without reloading would
+   * show their chords. Rebuilt locally from the stored definitions, no request.
+   */
+  #retessellateIfZoomed(): void {
+    const tolerance = this.#displayTolerance();
+    if (this.#toleranceAtLoad === 0 || tolerance >= this.#toleranceAtLoad / 2) return;
+    const arcs = [...this.#records.values()].filter((r) => r.kind === 'arc');
+    if (arcs.length > 0) this.#addWorking(arcs);
+    this.#toleranceAtLoad = tolerance;
+  }
+
+  /**
+   * A just-saved object goes straight into the working copy with the id and version the server
+   * returned — no reload (performance spec P). The edit counter moves with it when no colleague's
+   * change came in between, so the next change check does not report our own edit back.
+   */
+  #applyOwnCommit(created: ReadonlyArray<ElementRecord>, deleted: readonly string[], seq: string | undefined, count: number): void {
+    if (deleted.length) this.#removeWorking(deleted);
+    if (created.length) this.#addWorking(created);
+    if (seq && this.#editSeq !== null && BigInt(seq) === BigInt(this.#editSeq) + BigInt(count)) this.#editSeq = seq;
+    this.#afterWorkingChange();
+  }
+
+  /** The record of an object this client just created, as the server stored it. */
+  #localRecord(id: string, version: number, element: Change & { op: 'create' }): ElementRecord {
+    const el = element.element;
+    return {
+      id,
+      projectId: this.#projectId,
+      layerId: el.layerId,
+      kind: el.kind,
+      crs: el.crs,
+      coords: el.coords,
+      ...(el.params ? { params: el.params } : {}),
+      version,
+      bbox: recordBBox(el.coords, el.params),
+    };
+  }
+
+  // ---------------------------------------------------------------------------- colleagues' edits
+
+  /**
+   * Every 30 s while the tab is visible: changes since our edit counter, inside the loaded area
+   * (performance spec O). Nothing changed = one small request returning nothing.
+   */
+  #startChangePolling(): void {
+    if (!isWorkingSetSource(this.#store) || this.#editSeq === null) return;
+    this.#changeTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void this.#pollChanges();
+    }, CHANGE_POLL_MS);
+  }
+
+  async #pollChanges(): Promise<void> {
+    const store = this.#store;
+    if (!isWorkingSetSource(store) || this.#editSeq === null || this.#polling) return;
+    this.#polling = true;
+    try {
+      const area = this.#coverage.kind === 'loaded' ? this.#coverage.area : null;
+      const r = await store.changesSince(this.#editSeq, area);
+      if (r.reload) {
+        this.#editSeq = r.seq;
+        await this.#reloadViewport();
+        return;
+      }
+      if (r.changes.length === 0) {
+        this.#editSeq = r.seq;
+        return;
+      }
+      const deleted = r.changes.filter((c) => c.op === 'delete').map((c) => c.id);
+      const changed = r.changes.filter((c) => c.op !== 'delete').map((c) => c.id);
+      const fresh: ElementRecord[] = [];
+      for (let i = 0; i < changed.length; i += 2000) fresh.push(...(await this.#store.getExact(changed.slice(i, i + 2000))));
+      this.#removeWorking(deleted);
+      // Objects moved out of the loaded area are dropped; the rest replace their old versions.
+      const inside = area ? fresh.filter((rec) => intersects(rec.bbox, area)) : [];
+      this.#removeWorking(fresh.filter((rec) => !inside.includes(rec)).map((rec) => rec.id));
+      this.#addWorking(inside);
+      this.#editSeq = r.seq;
+      this.#afterWorkingChange();
+    } catch {
+      // Offline or server busy: the next poll tries again.
+    } finally {
+      this.#polling = false;
+    }
+  }
+}
+
+const CHANGE_POLL_MS = 30_000;
+
+/** Bounding box of a record from its coordinates; circles and arcs from their definition. */
+function recordBBox(coords: ReadonlyArray<readonly number[]>, params?: Readonly<Record<string, number>>): BBox {
+  let b: BBox = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const c of coords) b = [Math.min(b[0], c[0]!), Math.min(b[1], c[1]!), Math.max(b[2], c[0]!), Math.max(b[3], c[1]!)];
+  if (params && typeof params['cx'] === 'number' && typeof params['cy'] === 'number' && typeof params['r'] === 'number') {
+    const { cx, cy, r } = params as { cx: number; cy: number; r: number };
+    b = [Math.min(b[0], cx - r), Math.min(b[1], cy - r), Math.max(b[2], cx + r), Math.max(b[3], cy + r)];
+  }
+  return b;
 }
 
 /** Style of the single snap indicator (spec §5). Resolution-aware shapes are built in pixels. */

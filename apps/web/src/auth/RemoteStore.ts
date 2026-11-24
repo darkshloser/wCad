@@ -14,7 +14,9 @@ import type {
   QueryOptions,
   SnapVertex,
 } from '@wcad/store-contract';
-import { type Api, ApiError } from './api.ts';
+import type { ChangesResult, WorkingSetResult, WorkingSetSource } from '../map/workingSetPlan.ts';
+import { type Api, ApiError, apiTimings } from './api.ts';
+import { ElementFetcher } from './elementFetch.ts';
 
 /**
  * The GeometryStore contract over the wCAD API, for one project. Replaces the in-memory store, so
@@ -24,14 +26,38 @@ import { type Api, ApiError } from './api.ts';
  * Coordinates travel as JSON numbers, which round-trip float64 exactly (JSON.stringify writes the
  * shortest representation that parses back to the same double).
  */
-export class RemoteStore implements GeometryStore {
+export class RemoteStore implements GeometryStore, WorkingSetSource {
   readonly name = 'remote';
   readonly #api: Api;
   readonly #projectId: string;
+  readonly #fetcher = new ElementFetcher();
 
   constructor(api: Api, projectId: string) {
     this.#api = api;
     this.#projectId = projectId;
+  }
+
+  /** The working copy for an area, binary and decoded off the main thread (spec H, P, I). */
+  async workingSet(bbox: BBox, opts: { exclude?: BBox | null; limit?: number } = {}): Promise<WorkingSetResult> {
+    const r = await this.#fetcher.fetch({
+      url: this.#api.url(this.#path('working-set')),
+      token: await this.#api.token(),
+      body: { bbox, ...(opts.exclude ? { exclude: opts.exclude } : {}), ...(opts.limit ? { limit: opts.limit } : {}) },
+    });
+    if (!r.ok) throw new ApiError(r.status, r.code, r.message);
+    apiTimings.record(r.stats.totalMs);
+    for (const e of r.elements) (e as { projectId: string }).projectId = this.#projectId;
+    return { truncated: r.truncated, elements: r.elements, stats: r.stats };
+  }
+
+  /** Colleagues' changes after `since` inside an area (spec O). */
+  changesSince(since: string, bbox: BBox | null): Promise<ChangesResult> {
+    const q = new URLSearchParams({ since, ...(bbox ? { bbox: bbox.join(',') } : {}) });
+    return this.#api.get<ChangesResult>(`${this.#path('changes')}?${q.toString()}`);
+  }
+
+  dispose(): void {
+    this.#fetcher.dispose();
   }
 
   async getExact(ids: readonly string[]): Promise<ElementRecord[]> {

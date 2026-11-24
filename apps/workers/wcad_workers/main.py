@@ -55,6 +55,22 @@ def refresh_tile_service() -> None:
         log.warning("could not refresh the tile service: %s", exc)
 
 
+def prepare_tiles(project_id: int) -> None:
+    """Asks the tile service to prepare the project's zoomed-out tiles (performance spec L)."""
+    url = os.environ.get("TILES_URL")
+    secret = os.environ.get("TILES_ADMIN_SECRET")
+    if not url or not secret:
+        return
+    try:
+        req = urllib.request.Request(
+            f"{url}/admin/prepare?project={int(project_id)}", method="POST", headers={"x-wcad-admin": secret}
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            log.info("tile preparation started: %s", resp.read().decode("utf-8", "replace"))
+    except Exception as exc:  # noqa: BLE001 - preparation must never fail an import
+        log.warning("could not start tile preparation: %s", exc)
+
+
 def run_worker() -> int:
     from .import_job import run_once
 
@@ -88,6 +104,7 @@ def run_worker() -> int:
             result["failed"],
         )
         refresh_tile_service()
+        prepare_tiles(result["project_id"])
 
     log.info("worker stopped")
     return 0
@@ -180,6 +197,12 @@ def run_import(path: str, name: str | None, srid: int, budgets: bool = False) ->
             result["failed"],
         )
         log.info("extent %s", result["extent"])
+        if result.get("with_attributes") or result.get("attribute_errors"):
+            log.info(
+                "%s objects with attributes (%s with unreadable attributes, imported without them)",
+                f"{result.get('with_attributes', 0):,}",
+                f"{result.get('attribute_errors', 0):,}",
+            )
         if result.get("blocks"):
             log.info(
                 "%s block definitions, %s instances (%s dangling)",
@@ -201,6 +224,7 @@ def run_import(path: str, name: str | None, srid: int, budgets: bool = False) ->
                 log.info("  %-24s %s", kind, f"{count:,}")
 
         refresh_tile_service()
+        prepare_tiles(result["project_id"])
         web = os.environ.get("WEB_URL", "http://localhost:5173")
         log.info("project id %s — open %s/?project=%s", result["project_id"], web, result["project_id"])
 

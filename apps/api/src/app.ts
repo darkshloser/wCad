@@ -7,7 +7,14 @@
 
 import type { Pool, PoolClient } from 'pg';
 import type { BBox } from '@wcad/geo-core';
-import type { Change, NewElement } from '@wcad/store-contract';
+import {
+  type Change,
+  type NewElement,
+  ELEMENTS_MEDIA_TYPE,
+  WORKING_SET_LIMIT,
+  compactCurve,
+  encodeElements,
+} from '@wcad/store-contract';
 import { PostgresStore, ProjectRegistry } from '@wcad/store-postgis';
 import {
   type Permission,
@@ -17,6 +24,7 @@ import {
   asService,
   bearerToken,
   isRole,
+  transactionPool,
   userScopedPool,
   withUser,
 } from '@wcad/access';
@@ -48,6 +56,8 @@ import { CONSENT_VERSION, RateLimiter, parseRegistration } from './registration.
 
 export interface ApiDeps {
   readonly pool: Pool;
+  /** Read-only replica for read routes (performance spec N); defaults to `pool`. */
+  readonly readPool?: Pool;
   readonly verify: TokenVerifier;
   readonly directory: Directory;
   readonly fallbackExtent: BBox;
@@ -61,12 +71,16 @@ export interface Auth {
 }
 
 const USER_CACHE_MS = 5 * 60_000;
+/** Project rights per user (performance spec B). The database still enforces them on every query. */
+const RIGHTS_CACHE_MS = 30_000;
 const MAX_QUERY_LIMIT = 20_000;
+const READ = { readOnly: true } as const;
 const MAX_EXACT_IDS = 2_000;
 const MAX_CHANGES = 5_000;
 
 export function createApi(deps: ApiDeps): (req: ApiRequest) => Promise<ApiResponse> {
   const { pool, verify, directory } = deps;
+  const readPool = deps.readPool ?? pool;
   const now = deps.now ?? Date.now;
   const registry = new ProjectRegistry(pool, deps.fallbackExtent);
   const userCache = new Map<string, { id: string; email: string | null; name: string | null; at: number }>();
@@ -97,21 +111,66 @@ export function createApi(deps: ApiDeps): (req: ApiRequest) => Promise<ApiRespon
     return { principal, ctx: { userId, groups: principal.groups, isAdmin: principal.isAdmin } };
   }
 
-  /** Runs `fn` as the user after checking a project permission. 404 hides projects you can't see. */
-  async function inProject<T>(auth: Auth, projectId: string, perm: Permission, fn: (c: PoolClient) => Promise<T>): Promise<T> {
-    return withUser(pool, auth.ctx, async (c) => {
-      const r = await c.query("SELECT app_has($1, 'view') AS visible, app_has($1, $2) AS allowed", [projectId, perm]);
-      if (!r.rows[0]?.visible) throw new HttpError(404, 'not_found', 'Project not found.');
-      if (!r.rows[0]?.allowed) throw new HttpError(403, 'forbidden', 'You do not have permission to do that.');
-      return fn(c);
-    });
+  const rightsCache = new Map<string, { perms: ReadonlySet<string>; at: number }>();
+  const forgetRights = (projectId?: string) => {
+    if (!projectId) return rightsCache.clear();
+    for (const k of rightsCache.keys()) if (k.endsWith(`:${projectId}`)) rightsCache.delete(k);
+  };
+
+  async function checkProject(auth: Auth, c: PoolClient, projectId: string, perm: Permission): Promise<void> {
+    const key = `${auth.ctx.userId}:${auth.ctx.isAdmin ? 'a' : ''}${auth.ctx.groups.join(',')}:${projectId}`;
+    let entry = rightsCache.get(key);
+    if (!entry || now() - entry.at > RIGHTS_CACHE_MS) {
+      const r = await c.query('SELECT app_permissions($1) AS p', [projectId]);
+      entry = { perms: new Set((r.rows[0]?.p as string[] | null) ?? []), at: now() };
+      rightsCache.set(key, entry);
+    }
+    if (!entry.perms.has('view')) throw new HttpError(404, 'not_found', 'Project not found.');
+    if (!entry.perms.has(perm)) throw new HttpError(403, 'forbidden', 'You do not have permission to do that.');
   }
 
-  async function storeFor(auth: Auth, projectId: string): Promise<PostgresStore> {
-    const db = userScopedPool(pool, auth.ctx);
-    const project = await registry.get(projectId, db);
-    if (!project) throw new HttpError(404, 'not_found', 'Project not found.');
-    return new PostgresStore(db, project.scheme, project.info.srid, { attributesViaFunction: true });
+  /**
+   * Runs `fn` as the user after checking a project permission, in ONE transaction (performance
+   * spec B). 404 hides projects you can't see. Read routes may run on the replica (N).
+   */
+  async function inProject<T>(
+    auth: Auth,
+    projectId: string,
+    perm: Permission,
+    fn: (c: PoolClient) => Promise<T>,
+    opts: { readOnly?: boolean } = {},
+  ): Promise<T> {
+    return withUser(
+      opts.readOnly ? readPool : pool,
+      auth.ctx,
+      async (c) => {
+        await checkProject(auth, c, projectId, perm);
+        return fn(c);
+      },
+      opts,
+    );
+  }
+
+  /** inProject with the PostGIS store running inside the same transaction. */
+  async function withStore<T>(
+    auth: Auth,
+    projectId: string,
+    perm: Permission,
+    fn: (store: PostgresStore, c: PoolClient) => Promise<T>,
+    opts: { readOnly?: boolean } = {},
+  ): Promise<T> {
+    return inProject(
+      auth,
+      projectId,
+      perm,
+      async (c) => {
+        const db = transactionPool(c);
+        const project = await registry.get(projectId, db);
+        if (!project) throw new HttpError(404, 'not_found', 'Project not found.');
+        return fn(new PostgresStore(db, project.scheme, project.info.srid, { attributesViaFunction: true }), c);
+      },
+      opts,
+    );
   }
 
   const router = new Router();
@@ -199,22 +258,26 @@ export function createApi(deps: ApiDeps): (req: ApiRequest) => Promise<ApiRespon
 
   router.add('GET', '/projects/:id', authed(async (req, auth) => {
     const id = idParam(req.params['id']);
-    const row = await inProject(auth, id, 'view', async (c) =>
-      (
-        await c.query(
-          'SELECT p.id::text AS id, p.name, p.crs_code AS crs, p.created_at, app_permissions(p.id) AS permissions FROM projects p WHERE p.id = $1',
-          [id],
-        )
-      ).rows[0],
+    return ok(
+      await inProject(auth, id, 'view', async (c) => {
+        const row = (
+          await c.query(
+            `SELECT p.id::text AS id, p.name, p.crs_code AS crs, p.created_at, p.edit_seq::text AS "editSeq",
+                    app_permissions(p.id) AS permissions
+               FROM projects p WHERE p.id = $1`,
+            [id],
+          )
+        ).rows[0];
+        // Tile grid parameters, so the client builds the same grid as the tile service.
+        let tiling: { srid: number; extent: BBox } | null = null;
+        if ((row.permissions as string[]).includes('view_geometry')) {
+          registry.invalidate(id);
+          const p = await registry.get(id, transactionPool(c));
+          if (p) tiling = { srid: p.info.srid, extent: p.info.extent };
+        }
+        return { ...row, tiling };
+      }),
     );
-    // Tile grid parameters, so the client builds the same grid as the tile service.
-    let tiling: { srid: number; extent: BBox } | null = null;
-    if ((row.permissions as string[]).includes('view_geometry')) {
-      registry.invalidate(id);
-      const p = await registry.get(id, userScopedPool(pool, auth.ctx));
-      if (p) tiling = { srid: p.info.srid, extent: p.info.extent };
-    }
-    return ok({ ...row, tiling });
   }));
 
   router.add('PATCH', '/projects/:id', authed(async (req, auth) => {
@@ -235,6 +298,7 @@ export function createApi(deps: ApiDeps): (req: ApiRequest) => Promise<ApiRespon
       if (r.rowCount !== 1) throw new HttpError(403, 'forbidden', 'You do not have permission to do that.');
     });
     registry.invalidate(id);
+    forgetRights(id);
     return ok({ status: 'deleted' });
   }));
 
@@ -298,6 +362,7 @@ export function createApi(deps: ApiDeps): (req: ApiRequest) => Promise<ApiRespon
       await c.query("SELECT app_audit($1, 'member.added', NULL, $2)", [id, { type, principal, role }]);
       return { principalType: type, principal, role, label };
     });
+    forgetRights(id);
     return ok(member, 201);
   }));
 
@@ -315,6 +380,7 @@ export function createApi(deps: ApiDeps): (req: ApiRequest) => Promise<ApiRespon
       if (r.rowCount !== 1) throw new HttpError(404, 'not_found', 'Member not found.');
       await c.query("SELECT app_audit($1, 'member.role_changed', NULL, $2)", [id, { type, principal, role }]);
     });
+    forgetRights(id);
     return ok({ principalType: type, principal, role });
   }));
 
@@ -331,6 +397,7 @@ export function createApi(deps: ApiDeps): (req: ApiRequest) => Promise<ApiRespon
       if (r.rowCount !== 1) throw new HttpError(404, 'not_found', 'Member not found.');
       await c.query("SELECT app_audit($1, 'member.removed', NULL, $2)", [id, { type, principal }]);
     });
+    forgetRights(id);
     return ok({ status: 'removed' });
   }));
 
@@ -341,9 +408,30 @@ export function createApi(deps: ApiDeps): (req: ApiRequest) => Promise<ApiRespon
     const b = obj(req.body);
     const box = bbox(b['bbox']);
     const limit = Math.min(Number(b['limit'] ?? 5_000) || 5_000, MAX_QUERY_LIMIT);
-    await inProject(auth, id, 'view_geometry', async () => undefined);
-    const store = await storeFor(auth, id);
-    return ok({ elements: await store.queryBBox(id, box, { limit }) });
+    const elements = await withStore(auth, id, 'view_geometry', (store) => store.queryBBox(id, box, { limit }), READ);
+    return ok({ elements });
+  }));
+
+  // The working copy (performance spec H, P, I, G): bounded, optionally excluding an area the
+  // client already holds, and in the binary wire format when the client asks for it.
+  router.add('POST', '/projects/:id/working-set', authed(async (req, auth) => {
+    const id = idParam(req.params['id']);
+    const b = obj(req.body);
+    const box = bbox(b['bbox']);
+    const exclude = b['exclude'] === undefined || b['exclude'] === null ? undefined : bbox(b['exclude']);
+    const limit = Math.min(Math.max(1, Number(b['limit'] ?? WORKING_SET_LIMIT) || WORKING_SET_LIMIT), WORKING_SET_LIMIT);
+    const result = await withStore(
+      auth,
+      id,
+      'view_geometry',
+      (store) => store.workingSet(id, box, { limit, ...(exclude ? { exclude } : {}) }),
+      READ,
+    );
+    const elements = result.elements.map(compactCurve);
+    if ((req.headers['accept'] ?? '').includes(ELEMENTS_MEDIA_TYPE)) {
+      return { status: 200, body: encodeElements({ truncated: result.truncated, elements }), contentType: ELEMENTS_MEDIA_TYPE };
+    }
+    return ok({ truncated: result.truncated, elements });
   }));
 
   router.add('POST', '/projects/:id/exact', authed(async (req, auth) => {
@@ -351,9 +439,8 @@ export function createApi(deps: ApiDeps): (req: ApiRequest) => Promise<ApiRespon
     const raw = obj(req.body)['ids'];
     if (!Array.isArray(raw) || raw.length > MAX_EXACT_IDS) throw new HttpError(400, 'bad_request', `ids must be an array of at most ${MAX_EXACT_IDS}.`);
     const ids = raw.map((v) => idParam(String(v), 'element id'));
-    await inProject(auth, id, 'view_geometry', async () => undefined);
-    const store = await storeFor(auth, id);
-    return ok({ elements: (await store.getExact(ids)).filter((e) => e.projectId === id) });
+    const elements = await withStore(auth, id, 'view_geometry', async (store) => (await store.getExact(ids)).filter((e) => e.projectId === id), READ);
+    return ok({ elements });
   }));
 
   router.add('POST', '/projects/:id/snap', authed(async (req, auth) => {
@@ -361,24 +448,30 @@ export function createApi(deps: ApiDeps): (req: ApiRequest) => Promise<ApiRespon
     const b = obj(req.body);
     const box = bbox(b['bbox']);
     const limit = Math.min(Number(b['limit'] ?? 500) || 500, 2_000);
-    await inProject(auth, id, 'view_geometry', async () => undefined);
-    const store = await storeFor(auth, id);
-    return ok({ candidates: await store.snapCandidates(id, box, limit) });
+    return ok({ candidates: await withStore(auth, id, 'view_geometry', (store) => store.snapCandidates(id, box, limit), READ) });
   }));
 
   router.add('GET', '/projects/:id/count', authed(async (req, auth) => {
     const id = idParam(req.params['id']);
-    await inProject(auth, id, 'view_geometry', async () => undefined);
-    const store = await storeFor(auth, id);
-    return ok({ count: await store.count(id) });
+    return ok({ count: await withStore(auth, id, 'view_geometry', (store) => store.count(id), READ) });
+  }));
+
+  // Colleagues' edits since the client's last look (performance spec O).
+  router.add('GET', '/projects/:id/changes', authed(async (req, auth) => {
+    const id = idParam(req.params['id']);
+    const since = req.query.get('since') ?? '0';
+    if (!/^\d{1,18}$/.test(since)) throw new HttpError(400, 'bad_request', 'since must be a change number.');
+    const area = req.query.get('bbox');
+    const box = area ? bbox(area.split(',').map(Number)) : undefined;
+    const result = await withStore(auth, id, 'view_geometry', (store) => store.changesSince(id, since, box ? { bbox: box } : {}), READ);
+    return ok(result);
   }));
 
   router.add('GET', '/projects/:id/elements/:eid/metadata', authed(async (req, auth) => {
     const id = idParam(req.params['id']);
     const eid = idParam(req.params['eid'], 'element id');
-    await inProject(auth, id, 'view_attributes', async () => undefined);
-    const store = await storeFor(auth, id);
-    return ok({ metadata: (await store.getMetadata(eid)) ?? null });
+    // Not read-only: element_metadata() writes the audit entry for the read.
+    return ok({ metadata: (await withStore(auth, id, 'view_attributes', (store) => store.getMetadata(eid))) ?? null });
   }));
 
   router.add('POST', '/projects/:id/commit', authed(async (req, auth) => {
@@ -387,27 +480,25 @@ export function createApi(deps: ApiDeps): (req: ApiRequest) => Promise<ApiRespon
     if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_CHANGES) {
       throw new HttpError(400, 'bad_request', `changes must be a non-empty array of at most ${MAX_CHANGES}.`);
     }
-    const changes = await inProject(auth, id, 'edit', async (c) => {
+    // One transaction for the check, the write, the change log and the audit entry (spec B).
+    const result = await withStore(auth, id, 'edit', async (store, c) => {
       const defaultLayer = String(
         (await c.query("SELECT id FROM layers WHERE project_id = $1 ORDER BY (name = 'default') DESC, id LIMIT 1", [id])).rows[0]?.id ?? '',
       );
-      const normalized = raw.map((ch) => normalizeChange(ch, id, defaultLayer));
+      const changes = raw.map((ch) => normalizeChange(ch, id, defaultLayer));
       // Updates and deletes may only touch this project's objects.
-      const touched = normalized.filter((ch) => ch.op !== 'create').map((ch) => (ch as { id: string }).id);
+      const touched = changes.filter((ch) => ch.op !== 'create').map((ch) => (ch as { id: string }).id);
       if (touched.length > 0) {
         const found = (await c.query('SELECT id::text FROM elements WHERE project_id = $1 AND id = ANY ($2::bigint[])', [id, touched])).rows;
         if (found.length !== new Set(touched).size) throw new HttpError(404, 'not_found', 'Some objects are not in this project.');
       }
-      return normalized;
+      const r = await store.commit(id, changes);
+      const attributeChanges = changes.filter((ch) => ch.op !== 'delete' && ch.element.metadata !== undefined);
+      if (r.ok && attributeChanges.length > 0) {
+        await c.query("SELECT app_audit($1, 'attributes.changed', NULL, $2)", [id, { count: attributeChanges.length, ids: r.ids }]);
+      }
+      return r;
     });
-    const store = await storeFor(auth, id);
-    const result = await store.commit(id, changes);
-    const attributeChanges = changes.filter((ch) => ch.op !== 'delete' && ch.element.metadata !== undefined);
-    if (result.ok && attributeChanges.length > 0) {
-      await withUser(pool, auth.ctx, (c) =>
-        c.query("SELECT app_audit($1, 'attributes.changed', NULL, $2)", [id, { count: attributeChanges.length, ids: result.ids }]),
-      );
-    }
     return ok(result);
   }));
 

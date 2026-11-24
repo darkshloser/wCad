@@ -34,6 +34,11 @@ export interface BackdropOptions {
   readonly projectId: string;
   readonly tileServiceUrl: string;
   readonly layerIds?: readonly string[];
+  /**
+   * The project's edit counter when it was opened (performance spec M). Part of every tile
+   * address, so the browser may keep tiles indefinitely: a changed project gets new addresses.
+   */
+  readonly version?: string;
   onTileLoad?(ms: number): void;
   onTileError?(error: TileError): void;
   /** Access token for the Authorization header; tiles are private (access-control spec §4). */
@@ -51,7 +56,10 @@ export interface TileError {
 export { createTileGrid };
 
 export function createBackdropLayer(opts: BackdropOptions): VectorTileLayer {
-  const layerQuery = opts.layerIds?.length ? `?layers=${opts.layerIds.join(',')}` : '';
+  const query = new URLSearchParams();
+  if (opts.layerIds?.length) query.set('layers', opts.layerIds.join(','));
+  if (opts.version !== undefined) query.set('v', opts.version);
+  const layerQuery = query.size > 0 ? `?${query.toString().replace(/%2C/g, ',')}` : '';
   const format = new MVT();
 
   const source = new VectorTileSource({

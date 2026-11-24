@@ -1,11 +1,9 @@
 // wCAD — CAD/GIS Web Application
-// Copyright (C) 2026 Dobromir
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Geosoftware Ltd. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 //
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU Affero General Public License as published by the Free
-// Software Foundation, either version 3 of the License, or (at your option) any
-// later version. See the LICENSE file at the root of this repository.
+// Proprietary and confidential. Unauthorized copying, use, modification or distribution
+// is prohibited. See the LICENSE file at the root of this repository.
 
 /**
  * Minimal streaming DXF (R2000 / AC1015 ASCII) writer for test fixtures.
@@ -27,14 +25,49 @@
 import { createWriteStream, type WriteStream } from 'node:fs';
 import { once } from 'node:events';
 
-export type Entity =
+/**
+ * Optional attributes, written as the entity's extended data (XDATA) under the registered
+ * application WCAD: group 1000 strings that concatenate to one JSON object. The importer reads
+ * them into the object's attributes (apps/workers/wcad_workers/entities.py, read_attributes).
+ */
+export interface WithAttributes {
+  attributes?: Record<string, unknown>;
+}
+
+export type Entity = (
   | { type: 'POINT'; layer: string; x: number; y: number; z?: number }
   | { type: 'LINE'; layer: string; x1: number; y1: number; x2: number; y2: number; z?: number }
   | { type: 'CIRCLE'; layer: string; cx: number; cy: number; r: number }
   | { type: 'ARC'; layer: string; cx: number; cy: number; r: number; startDeg: number; endDeg: number }
   | { type: 'LWPOLYLINE'; layer: string; points: Array<[number, number]>; closed?: boolean; bulges?: number[] }
   | { type: 'TEXT'; layer: string; x: number; y: number; height: number; value: string }
-  | { type: 'INSERT'; layer: string; blockName: string; x: number; y: number; rotationDeg?: number };
+  | { type: 'INSERT'; layer: string; blockName: string; x: number; y: number; rotationDeg?: number }
+) &
+  WithAttributes;
+
+/** Registered application name of wCAD's attribute XDATA. */
+export const ATTRIBUTE_APPID = 'WCAD';
+/** DXF limit for one group 1000 string, in bytes. */
+const XDATA_STRING_BYTES = 255;
+
+/** Splits `text` into pieces of at most `maxBytes` UTF-8 bytes, never inside a character. */
+export function chunkUtf8(text: string, maxBytes = XDATA_STRING_BYTES): string[] {
+  const out: string[] = [];
+  let current = '';
+  let bytes = 0;
+  for (const ch of text) {
+    const n = Buffer.byteLength(ch, 'utf8');
+    if (bytes + n > maxBytes) {
+      out.push(current);
+      current = '';
+      bytes = 0;
+    }
+    current += ch;
+    bytes += n;
+  }
+  if (current) out.push(current);
+  return out;
+}
 
 export class DxfWriter {
   #stream: WriteStream;
@@ -70,6 +103,18 @@ export class DxfWriter {
     head += this.#pair(9, '$ACADVER') + this.#pair(1, 'AC1015');
     head += this.#pair(9, '$INSBASE') + this.#pair(10, 0) + this.#pair(20, 0) + this.#pair(30, 0);
     head += this.#pair(9, '$HANDSEED') + this.#pair(5, 'FFFF');
+    head += this.#pair(0, 'ENDSEC');
+
+    // XDATA may only name registered applications, so the APPID table lists ACAD and WCAD.
+    head += this.#pair(0, 'SECTION') + this.#pair(2, 'TABLES');
+    head += this.#pair(0, 'TABLE') + this.#pair(2, 'APPID') + this.#pair(5, this.#nextHandle());
+    head += this.#pair(100, 'AcDbSymbolTable') + this.#pair(70, 2);
+    for (const app of ['ACAD', ATTRIBUTE_APPID]) {
+      head += this.#pair(0, 'APPID') + this.#pair(5, this.#nextHandle());
+      head += this.#pair(100, 'AcDbSymbolTableRecord') + this.#pair(100, 'AcDbRegAppTableRecord');
+      head += this.#pair(2, app) + this.#pair(70, 0);
+    }
+    head += this.#pair(0, 'ENDTAB');
     head += this.#pair(0, 'ENDSEC');
 
     head += this.#pair(0, 'SECTION') + this.#pair(2, 'BLOCKS');
@@ -148,6 +193,11 @@ export class DxfWriter {
         s += this.#pair(2, e.blockName) + this.#pair(10, e.x) + this.#pair(20, e.y) + this.#pair(30, 0);
         if (e.rotationDeg) s += this.#pair(50, e.rotationDeg);
         break;
+    }
+    // Extended data comes last in an entity, after every subclass.
+    if (e.attributes) {
+      s += this.#pair(1001, ATTRIBUTE_APPID);
+      for (const piece of chunkUtf8(JSON.stringify(e.attributes))) s += this.#pair(1000, piece);
     }
     return s;
   }

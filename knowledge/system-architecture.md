@@ -95,7 +95,12 @@ users. The other ports are published for development and debugging.
 
 Schema:
 - `docker/postgis/init.sql` runs once, on an empty data directory.
-- Migrations live in `docker/postgis/migrations/` (`001_block_geometry.sql`, `002_access_control.sql`, `003_repair_drawn_curves.sql`).
+- Migrations live in `docker/postgis/migrations/` (`001_block_geometry.sql`, `002_access_control.sql`, `003_repair_drawn_curves.sql`, `004_scale.sql`).
+- Migration 004 (`knowledge/performance-and-sync-spec.md`) adds:
+  - `projects.edit_seq` and `projects.changes_floor`;
+  - `element_changes`, partitioned by month and maintained daily by the API;
+  - `elements.space_key` (map order) with its index;
+  - the `tile-prep` service identity.
 - The workers apply them (`python -m wcad_workers.migrate`) and record them in `schema_migrations`.
 - Main tables:
   - drawing data: `projects`, `layers`, `styles`, `block_definitions`, `elements` (partitioned per project), `element_history`, `dirty_tiles`;
@@ -134,23 +139,45 @@ Configured in `apps/web/vite.config.ts` (targets from `API_PROXY_TARGET`, `TILES
 5. Issuer is always `http://localhost:8080/realms/wcad`, pinned by `KC_HOSTNAME`.
 6. `api` and `tiles` verify signatures with keys fetched from `keycloak:8080` (JWKS over the internal network), and check issuer, audience `wcad-api` and expiry.
 
-### API request (e.g. load objects, commit edits)
+### API request (e.g. commit edits)
 1. The browser sends `/api/projects/:id/…` with `Authorization: Bearer`.
 2. `api` verifies the token and upserts the user (cached for 5 minutes).
-3. `api` opens a transaction as `wcad_app`, sets `app.user_id`, `app.user_groups` and `app.user_admin`, then runs the queries.
+3. `api` runs everything in **one transaction** as `wcad_app`:
+   - BEGIN and the transaction-local `app.user_id`, `app.user_groups` and `app.user_admin` go in one round trip;
+   - then the project rights check (cached 30 s), the queries, the change log and the audit entry;
+   - read routes use `BEGIN READ ONLY` and the replica when `DATABASE_URL_REPLICA` is set.
 4. RLS policies decide what is visible or writable. Attributes come only through `element_metadata()`, which checks the permission and writes an audit entry.
+5. Every response carries `Server-Timing` (`db`, `total`).
+
+### Working copy (exact objects the user can select, snap to and edit)
+1. The engine asks `POST /api/projects/:id/working-set` for the view plus half a view on every side, excluding the area it already holds.
+2. The request is made from a Web Worker with `Accept: application/vnd.wcad.elements`. The binary reply is decoded in the worker.
+3. The API counts first and stops at 20,001. If the area holds more, it answers `truncated` and the map shows tiles only.
+4. Panning or zooming inside the loaded area makes no request.
+5. Snapping searches the working copy's spatial index locally.
+6. Own saves are added to the working copy from the commit reply, with no reload.
+7. Every 30 s, `GET /changes?since=<edit_seq>&bbox=` brings in colleagues' edits.
 
 ### Tiles
 1. The browser (OpenLayers) requests `/tile-service/tiles/:project/{z}/{x}/{y}.mvt` with the bearer token.
 2. `tiles` verifies the token, then checks that the user may see geometry in that project (cached 30 seconds per user and project).
 3. `tiles` serves the tile from the cache tiers: Valkey (hot), then the object store (cold), then PostGIS, which generates it as `wcad_app` under the same RLS.
-4. Responses carry `cache-control: private, no-cache` and an `ETag`: the browser revalidates every time and gets a `304` when nothing changed, so a reload never shows an edited or deleted object's old shape. Tiles are display-only: never hit-tested or edited (P1).
+4. Tile addresses carry `?v=<edit_seq when the project was opened>`.
+   - Versioned tiles are sent with `cache-control: private, max-age=31536000, immutable`, so reopening an unchanged project costs no tile requests.
+   - Unversioned tiles are sent with `private, no-cache` plus an `ETag`, so the browser revalidates every time.
+   - Tiles are display-only: never hit-tested or edited (P1).
+5. Zoomed-out tiles (every level with at most 1,024 tiles over the project) are prepared in the background under the `tile-prep` identity:
+   - after an import, via `POST /admin/prepare` with the shared `TILES_ADMIN_SECRET`;
+   - after edits, by stale-while-revalidate: the old tile is served while a new one is built.
+
+   Detailed tiles are evicted after edits and rebuilt on the next request.
 5. What a tile draws is the stored path in `geom` and the LOD columns. For circles and arcs, the store tessellates that path from `params` at a 0.01-unit tolerance, the same as the importer, whatever coordinates the client sent.
 
 ### Import
 1. A job row is added to `import_jobs`; `workers` claims it.
 2. `workers` streams the DXF into `elements` as owner, committing checkpoints in the same transaction as the data.
-3. `workers` marks the affected tiles dirty, then calls `tiles` `POST /admin/refresh` so new project extents are picked up.
+3. `workers` logs one bulk change, so open clients reload. It then runs `wcad_optimize_project`, which rewrites the rows in map order and refreshes the statistics.
+4. `workers` calls `tiles`: first `/admin/refresh`, so new project extents are picked up, then `/admin/prepare`, which builds the zoomed-out tiles.
 4. Imported projects have **no members** until an administrator or owner adds them (open item).
 
 ## 5. Configuration
@@ -170,6 +197,9 @@ Defaults are in `docker-compose.yml`; overrides go in `.env` (see `.env.example`
 | `WEB_ORIGIN` | api, tiles | CORS origin (only matters for direct cross-origin calls) |
 | `TRUST_PROXY` | api | `1` = take client IP from the last `X-Forwarded-For` hop |
 | `AUDIT_RETENTION_DAYS` | api | Audit log retention (default 365) |
+| `CHANGE_RETENTION_DAYS` | api | Change log retention (default 30); older months are dropped |
+| `DATABASE_URL_REPLICA` | api, tiles | Optional read-only replica for read routes and tiles |
+| `TILES_ADMIN_SECRET` | tiles, workers | Protects `/admin/prepare`; unset disables it |
 | `VITE_API_URL`, `VITE_TILE_SERVICE_URL`, `VITE_OIDC_TOKEN_URL` | web (browser) | Same-origin paths `/api`, `/tile-service`, `/idp/…/token` |
 | `VITE_OIDC_AUTHORITY`, `VITE_OIDC_CLIENT_ID` | web (browser) | Keycloak realm URL for sign-in navigation; client `wcad-web` |
 | `API_PROXY_TARGET`, `TILES_PROXY_TARGET`, `IDP_PROXY_TARGET` | web (dev server) | Where the proxy forwards |
@@ -217,10 +247,16 @@ Keycloak realm (`docker/keycloak/realm/wcad-realm.json`):
 
 - **`docker/nginx/web.conf` is out of date.** It forwards `/tiles/` to `api` and caches tiles
   publicly. It must forward `/tile-service/` to `tiles` without public caching (tiles are now
-  private), and add `/idp/`. Fix this before any production build.
+  private), and add `/idp/`. It must also enable HTTP/2 and gzip/brotli for `/api/`, and must not
+  expose `/tile-service/admin/`. Fix this before any production build.
 - The `docker-compose.yml` header refers to `docker-compose.prod.yml`, which does not exist yet.
 - The `/ws` path in `web.conf` is for future real-time collaboration (Phase 7); nothing serves it today.
 - `import` and `seed` do not assign project owners yet.
+- Not done yet from the performance spec:
+  - one area-specific tile address per changed area (today any edit changes every tile address once per reopen);
+  - splitting a single huge project into several partitions;
+  - the PgBouncer and replica containers themselves (the code is ready for both).
+- The `tools/seed` bulk loader does not log a bulk change or optimise map order. Run `.\wcad.ps1 optimize -Project <id>` after seeding.
 
 ## 9. Checklist when changing the topology
 

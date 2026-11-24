@@ -32,6 +32,8 @@ export interface TileCacheStats {
   coldHits: number;
   misses: number;
   errors: number;
+  /** Tiles rebuilt in the background while the old copy kept being served. */
+  refreshes: number;
 }
 
 export interface TileCacheOptions {
@@ -42,7 +44,7 @@ export interface TileCacheOptions {
 }
 
 export class TileCache {
-  readonly stats: TileCacheStats = { hotHits: 0, coldHits: 0, misses: 0, errors: 0 };
+  readonly stats: TileCacheStats = { hotHits: 0, coldHits: 0, misses: 0, errors: 0, refreshes: 0 };
 
   // Explicit fields rather than constructor parameter properties: these services run under
   // `node --experimental-strip-types`, which only erases type annotations and cannot generate
@@ -89,6 +91,18 @@ export class TileCache {
 
   async invalidateMany(keys: readonly string[]): Promise<void> {
     for (const key of keys) await this.invalidate(key);
+  }
+
+  /**
+   * Rebuilds a tile and overwrites both tiers WITHOUT evicting first, so readers keep getting the
+   * previous tile until the new one is stored (stale-while-revalidate, performance spec L).
+   * `generate` overrides the default, e.g. to build under the tile-preparation identity.
+   */
+  async refresh(key: string, generate: (key: string) => Promise<Uint8Array> = this.#opts.generate): Promise<void> {
+    const fresh = await generate(key);
+    await this.#safe(() => this.#hot.set(key, fresh));
+    await this.#safe(() => this.#cold.set(key, fresh));
+    this.stats.refreshes++;
   }
 
   get hitRate(): number {

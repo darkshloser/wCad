@@ -6,6 +6,19 @@
 // is prohibited. See the LICENSE file at the root of this repository.
 
 import type { PerfSnapshot } from '../map/instrumentation.ts';
+import type { LoadStats } from '../map/workingSetPlan.ts';
+
+/** Network and loading figures (knowledge/performance-and-sync-spec.md §1). */
+export interface NetSnapshot {
+  readonly lastLoad: LoadStats | null;
+  readonly apiP95Ms: number;
+  readonly apiCalls: number;
+  readonly tooMany: boolean;
+}
+
+function kb(bytes: number): string {
+  return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
 
 /**
  * The performance readout is deliberately always visible rather than hidden behind a debug flag.
@@ -21,8 +34,11 @@ export function StatusBar(props: {
   /** `SNAP`, `SNAP OFF` or `SNAP · endpoint` / `SNAP · centre` (snapping spec §3, §5). */
   snapLabel?: string;
   perf?: PerfSnapshot | null;
+  net?: NetSnapshot | null;
 }) {
   const perf = props.perf;
+  const net = props.net;
+  const load = net?.lastLoad ?? null;
   const fpsClass = !perf ? '' : perf.fps >= 55 ? 'good' : perf.fps >= 30 ? 'warn' : 'bad';
 
   return (
@@ -53,6 +69,29 @@ export function StatusBar(props: {
             </span>
           )}
         </>
+      )}
+      {load && (
+        <span
+          className="perf load"
+          title={
+            `Last working-copy load: ${load.objects} objects, ${kb(load.bytes)}\n` +
+            `Total ${load.totalMs.toFixed(0)} ms — server ${load.serverMs?.toFixed(0) ?? '?'} ms ` +
+            `(database ${load.dbMs?.toFixed(0) ?? '?'} ms), decoding ${load.decodeMs.toFixed(0)} ms`
+          }
+        >
+          load {load.objects} · {kb(load.bytes)} · {load.totalMs.toFixed(0)} ms
+          {load.serverMs !== null ? ` (srv ${load.serverMs.toFixed(0)})` : ''}
+        </span>
+      )}
+      {net && net.apiCalls > 0 && (
+        <span className="perf" title={`95th percentile of the last ${Math.min(200, net.apiCalls)} API calls`}>
+          api p95 {net.apiP95Ms.toFixed(0)} ms
+        </span>
+      )}
+      {net?.tooMany && (
+        <span className="perf warn" title="More objects in view than the working copy may hold: tiles only. Zoom in to select, snap or edit.">
+          tiles only
+        </span>
       )}
       <span className="coordinate">{props.coordinate}</span>
       <span className="crs">{props.crs}</span>

@@ -24,6 +24,25 @@ export class ApiError extends Error {
 export type TokenSource = () => Promise<string | null>;
 
 /**
+ * API call durations, for the status bar (knowledge/performance-and-sync-spec.md §1). Kept per
+ * page; the last 200 calls.
+ */
+export const apiTimings = {
+  samples: [] as number[],
+  count: 0,
+  record(ms: number): void {
+    this.samples.push(ms);
+    this.count++;
+    if (this.samples.length > 200) this.samples.shift();
+  },
+  p95(): number {
+    if (this.samples.length === 0) return 0;
+    const sorted = [...this.samples].sort((a, b) => a - b);
+    return sorted[Math.min(sorted.length - 1, Math.ceil(0.95 * sorted.length) - 1)]!;
+  },
+};
+
+/**
  * fetch() with a readable error when the server cannot be reached at all. The browser's own
  * message for that ("Failed to fetch") tells the user nothing.
  */
@@ -35,6 +54,11 @@ async function reach(url: string, init: RequestInit): Promise<Response> {
   }
 }
 
+export interface ProjectDetailSeq {
+  /** The project's edit counter when it was opened (performance spec M, O). */
+  readonly editSeq?: string;
+}
+
 export interface ProjectSummary {
   readonly id: string;
   readonly name: string;
@@ -42,7 +66,7 @@ export interface ProjectSummary {
   readonly permissions: readonly Permission[];
 }
 
-export interface ProjectDetail extends ProjectSummary {
+export interface ProjectDetail extends ProjectSummary, ProjectDetailSeq {
   /** Tile grid parameters; null when the user may not see geometry (administrators). */
   readonly tiling: { readonly srid: number; readonly extent: BBox } | null;
 }
@@ -93,8 +117,18 @@ export class Api {
   members = async (id: string) => (await this.get<{ members: Member[] }>(`/projects/${id}/members`)).members;
   groups = async (id: string) => (await this.get<{ groups: string[] }>(`/projects/${id}/groups`)).groups;
 
+  /** Absolute API address for a path (used by the working-copy loader, which fetches itself). */
+  url(path: string): string {
+    return `${this.#base}${path}`;
+  }
+
+  token(): Promise<string | null> {
+    return this.#token();
+  }
+
   async #call<T>(method: string, path: string, body?: unknown): Promise<T> {
     const token = await this.#token();
+    const t0 = performance.now();
     const res = await reach(`${this.#base}${path}`, {
       method,
       headers: {
@@ -104,6 +138,7 @@ export class Api {
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    apiTimings.record(performance.now() - t0);
     if (!res.ok) {
       throw new ApiError(
         res.status,

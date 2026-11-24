@@ -55,7 +55,13 @@ export interface Conflict {
 }
 
 export type CommitResult =
-  | { readonly ok: true; readonly ids: readonly string[]; readonly versions: readonly number[] }
+  | {
+      readonly ok: true;
+      readonly ids: readonly string[];
+      readonly versions: readonly number[];
+      /** The project's edit counter after this commit (stores that keep a change log). */
+      readonly seq?: string;
+    }
   | { readonly ok: false; readonly conflicts: readonly Conflict[] };
 
 export interface QueryOptions {

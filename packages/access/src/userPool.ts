@@ -20,14 +20,68 @@ export interface UserContext {
   readonly isAdmin: boolean;
 }
 
-const SET_LOCAL =
-  "SELECT set_config('app.user_id', $1, true), set_config('app.user_groups', $2, true), set_config('app.user_admin', $3, true)";
-const SET_SESSION =
-  "SELECT set_config('app.user_id', $1, false), set_config('app.user_groups', $2, false), set_config('app.user_admin', $3, false)";
-const RESET = 'RESET app.user_id; RESET app.user_groups; RESET app.user_admin';
-
 function settings(ctx: UserContext): string[] {
   return [ctx.userId, JSON.stringify(ctx.groups), ctx.isAdmin ? 'on' : 'off'];
+}
+
+/** Escapes a value as an SQL string literal (same rules as pg's escapeLiteral). */
+export function sqlLiteral(value: string): string {
+  let hasBackslash = false;
+  let out = "'";
+  for (const ch of value) {
+    if (ch === "'") out += "''";
+    else if (ch === '\\') {
+      out += '\\\\';
+      hasBackslash = true;
+    } else out += ch;
+  }
+  out += "'";
+  return hasBackslash ? ` E${out}` : out;
+}
+
+/**
+ * BEGIN and the transaction-local identity in ONE round trip (performance spec B). A
+ * parameterless multi-statement query uses PostgreSQL's simple protocol, so the values are inlined
+ * as escaped literals; they come from a verified token and the users table, never from a request.
+ *
+ * Transaction-local (`set_config(..., true)`) everywhere: the identity can never outlive the
+ * transaction, which is also what lets the services sit behind a transaction-pooling PgBouncer (N).
+ */
+export function beginAs(ctx: UserContext, opts: { readOnly?: boolean } = {}): string {
+  const [id, groups, admin] = settings(ctx).map(sqlLiteral);
+  return (
+    `${opts.readOnly ? 'BEGIN READ ONLY' : 'BEGIN'}; ` +
+    `SELECT set_config('app.user_id', ${id}, true), set_config('app.user_groups', ${groups}, true), ` +
+    `set_config('app.user_admin', ${admin}, true)`
+  );
+}
+
+/**
+ * A pool-shaped view of ONE client that is already inside a transaction, so code written against
+ * a pool (PostgresStore) runs inside the caller's transaction: one transaction per request (B).
+ * A nested BEGIN/COMMIT/ROLLBACK — PostgresStore.commit's own — becomes a savepoint, so a store
+ * rollback undoes only its own work and the caller still decides the outcome.
+ */
+export function transactionPool(client: PoolClient): Queryable & Pool {
+  const scoped: Queryable = {
+    query: ((text: string, params?: unknown[]) => client.query(text, params)) as Queryable['query'],
+    async connect(): Promise<PoolClient> {
+      const nested = Object.create(client) as PoolClient;
+      nested.query = ((text: unknown, params?: unknown) => {
+        if (typeof text === 'string') {
+          const t = text.trim().toUpperCase();
+          if (t === 'BEGIN') return client.query('SAVEPOINT wcad_nested');
+          if (t === 'COMMIT') return client.query('RELEASE SAVEPOINT wcad_nested');
+          if (t === 'ROLLBACK') return client.query('ROLLBACK TO SAVEPOINT wcad_nested');
+        }
+        return client.query(text as string, params as unknown[]);
+      }) as PoolClient['query'];
+      nested.release = (() => undefined) as PoolClient['release'];
+      return nested;
+    },
+    async end(): Promise<void> {},
+  };
+  return scoped as Queryable & Pool;
 }
 
 /** The subset of pg's Pool that the stores use. */
@@ -42,9 +96,10 @@ export interface Queryable {
  *
  * - `query()` runs in its own transaction with transaction-local settings, so the identity can
  *   never outlive the statement.
- * - `connect()` (used by PostgresStore.commit for its own transaction) sets session settings and
- *   RESETs them before the connection goes back to the pool; if the reset fails the connection is
- *   destroyed rather than reused with someone else's identity.
+ * - `connect()` (used by PostgresStore.commit for its own transaction) starts the transaction
+ *   with the identity already set; the store's own BEGIN is then a no-op, its COMMIT/ROLLBACK end
+ *   the transaction, and a release with the transaction still open rolls it back. Transaction-
+ *   local throughout, so nothing has to be reset before the connection is reused.
  *
  * This is what lets the unchanged PostgresStore run under row-level security.
  */
@@ -56,24 +111,35 @@ export function userScopedPool(pool: Pool, ctx: UserContext): Queryable & Pool {
     async connect(): Promise<PoolClient> {
       const client = await pool.connect();
       try {
-        await client.query(SET_SESSION, settings(ctx));
+        await client.query(beginAs(ctx));
       } catch (err) {
         client.release(err as Error);
         throw err;
       }
+      let open = true;
+      const realQuery = client.query.bind(client) as (...a: unknown[]) => Promise<QueryResult>;
       const realRelease = client.release.bind(client);
+      client.query = ((text: unknown, ...rest: unknown[]) => {
+        if (typeof text === 'string') {
+          const t = text.trim().toUpperCase();
+          if (t === 'BEGIN') return Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult);
+          if (t === 'COMMIT' || t === 'ROLLBACK') open = false;
+        }
+        return realQuery(text, ...rest);
+      }) as PoolClient['query'];
       let released = false;
       client.release = ((err?: Error | boolean) => {
         if (released) return;
         released = true;
-        if (err) {
+        client.query = realQuery as PoolClient['query'];
+        client.release = realRelease;
+        if (err || !open) {
           realRelease(err);
           return;
         }
-        client
-          .query(RESET)
+        realQuery('ROLLBACK')
           .then(() => realRelease())
-          .catch((resetErr: Error) => realRelease(resetErr));
+          .catch((e: Error) => realRelease(e));
       }) as PoolClient['release'];
       return client;
     },
@@ -84,12 +150,19 @@ export function userScopedPool(pool: Pool, ctx: UserContext): Queryable & Pool {
   return scoped as Queryable & Pool;
 }
 
-/** Runs `fn` inside one transaction as `ctx`. Commits on success, rolls back on any error. */
-export async function withUser<T>(pool: Pool, ctx: UserContext, fn: (client: PoolClient) => Promise<T>): Promise<T> {
+/**
+ * Runs `fn` inside one transaction as `ctx`. Commits on success, rolls back on any error.
+ * `readOnly` marks read routes, which may then run on a read-only replica (performance spec N).
+ */
+export async function withUser<T>(
+  pool: Pool,
+  ctx: UserContext,
+  fn: (client: PoolClient) => Promise<T>,
+  opts: { readOnly?: boolean } = {},
+): Promise<T> {
   const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    await client.query(SET_LOCAL, settings(ctx));
+    await client.query(beginAs(ctx, opts));
     const result = await fn(client);
     await client.query('COMMIT');
     return result;
@@ -99,6 +172,37 @@ export async function withUser<T>(pool: Pool, ctx: UserContext, fn: (client: Poo
   } finally {
     client.release();
   }
+}
+
+/**
+ * A pool-shaped view whose queries run as the tile-preparation service identity
+ * (`app.service = 'tile-prep'`, migration 004): read-only, may read the GEOMETRY of every project
+ * so zoomed-out tiles can be prepared in the background (performance spec L). Never used for a
+ * request made by a user, and attributes stay unreadable to wcad_app regardless.
+ */
+export function tilePrepPool(pool: Pool): Queryable & Pool {
+  const begin = "BEGIN READ ONLY; SELECT set_config('app.service', 'tile-prep', true)";
+  const scoped: Queryable = {
+    async query<R extends QueryResultRow = QueryResultRow>(text: string, params?: unknown[]): Promise<QueryResult<R>> {
+      const client = await pool.connect();
+      try {
+        await client.query(begin);
+        const result = await client.query<R>(text, params);
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    async connect(): Promise<PoolClient> {
+      throw new Error('tilePrepPool is read-only and does not hand out connections');
+    },
+    async end(): Promise<void> {},
+  };
+  return scoped as Queryable & Pool;
 }
 
 /** For calls made before a user id exists (sign-in upsert, registration). */

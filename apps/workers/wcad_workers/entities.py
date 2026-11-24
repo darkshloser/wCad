@@ -26,6 +26,7 @@ trusting this comment.
 
 from __future__ import annotations
 
+import json
 import math
 from collections import Counter
 from dataclasses import dataclass, field
@@ -142,6 +143,10 @@ class MappingReport:
 
     total: int = 0
     mapped: int = 0
+    # Entities that carried WCAD attributes, and those whose attributes could not be read (the
+    # geometry is still imported; the attributes are not).
+    with_attributes: int = 0
+    attribute_errors: int = 0
     unsupported: Counter = field(default_factory=Counter)
     failed: Counter = field(default_factory=Counter)
     errors: list[dict[str, Any]] = field(default_factory=list)
@@ -183,6 +188,8 @@ class MappingReport:
             "unsupported_total": self.unsupported_total,
             "failed": dict(self.failed),
             "failed_total": self.failed_total,
+            "with_attributes": self.with_attributes,
+            "attribute_errors": self.attribute_errors,
             "errors": self.errors,
         }
 
@@ -517,5 +524,42 @@ def map_entities(entities: Iterable[Any], report: MappingReport, tolerance: floa
             )
             continue
 
+        try:
+            attributes = read_attributes(entity)
+        except ValueError:
+            attributes = None
+            report.attribute_errors += 1
+        if attributes:
+            report.with_attributes += 1
+            # The importer's own keys (text, block placement) win over a same-named attribute.
+            mapped.metadata = {**attributes, **(mapped.metadata or {})}
+
         report.record_mapped()
         yield mapped
+
+
+# Attributes travel in each entity's extended data (XDATA) under this registered application
+# name: group 1000 strings that, concatenated, are one JSON object. DXF limits a 1000 string to
+# 255 bytes, hence the chunks. Other applications' XDATA is left alone.
+ATTRIBUTE_APPID: Final[str] = "WCAD"
+
+
+def read_attributes(entity: Any) -> Optional[dict[str, Any]]:
+    """
+    The entity's WCAD attributes as a dict, None when it has none. Raises ValueError when the
+    extended data is present but is not a JSON object.
+    """
+    has_xdata = getattr(entity, "has_xdata", None)
+    if has_xdata is None or not has_xdata(ATTRIBUTE_APPID):
+        return None
+    tags = entity.get_xdata(ATTRIBUTE_APPID)
+    text = "".join(str(t.value) for t in tags if t.code == 1000)
+    if not text:
+        return None
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"WCAD attributes are not valid JSON: {exc}") from None
+    if not isinstance(value, dict):
+        raise ValueError("WCAD attributes must be a JSON object")
+    return value

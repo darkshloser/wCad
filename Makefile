@@ -9,7 +9,8 @@ FILE ?= fixtures/small.dxf
 
 .PHONY: help up down logs ps test test-watch test-integration typecheck lint depcruise \
         shell psql valkey seed bench tile-metrics projects verify e2e fixtures fixture-large \
-        flush-tiles test-workers import import-bench migrate migrate-status clean keycloak-logs keycloak-reset
+        flush-tiles test-workers import import-bench migrate migrate-status clean keycloak-logs keycloak-reset \
+        optimize prepare-tiles
 
 help:
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
@@ -120,6 +121,14 @@ bench: ## Benchmark the tile service against the Phase 2 budgets
 
 tile-metrics: ## Show tile cache counters
 	@curl -s $(TILES_URL)/metrics
+
+optimize: ## Rewrite a project in map order (PROJECT=<id>); locks it while running
+	@test -n "$(PROJECT)" || (echo "Usage: make optimize PROJECT=<id>" && exit 1)
+	$(COMPOSE) exec postgis psql -U wcad -d wcad -c "SELECT wcad_optimize_project($(PROJECT))"
+
+prepare-tiles: ## Build a project's zoomed-out tiles in the background (PROJECT=<id>)
+	@test -n "$(PROJECT)" || (echo "Usage: make prepare-tiles PROJECT=<id>" && exit 1)
+	$(COMPOSE) exec tiles sh -c "node -e \"fetch('http://localhost:3001/admin/prepare?project=$(PROJECT)',{method:'POST',headers:{'x-wcad-admin':process.env.TILES_ADMIN_SECRET}}).then(r=>r.text()).then(console.log)\""
 
 projects: ## List all projects and their owners (database view)
 	$(COMPOSE) exec postgis psql -U wcad -d wcad -c "SELECT p.id, p.name, p.crs_code AS crs FROM projects p ORDER BY p.id"

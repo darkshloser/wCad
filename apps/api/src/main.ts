@@ -11,6 +11,7 @@ import { asService, createTokenVerifier } from '@wcad/access';
 import { fallbackExtentFromEnv } from '@wcad/store-postgis';
 import { createApi } from './app.ts';
 import { KeycloakAdmin } from './keycloak.ts';
+import { type RequestTiming, instrumentPool, requestTiming, serverTimingHeader } from './timing.ts';
 
 /**
  * wCAD API server (knowledge/access-control-spec.md). Configuration comes from the environment
@@ -30,10 +31,16 @@ const TRUST_PROXY = env['TRUST_PROXY'] === '1';
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const AUDIT_RETENTION_DAYS = Number(env['AUDIT_RETENTION_DAYS'] ?? 365);
 
-const pool = new pg.Pool({ connectionString: required('DATABASE_URL'), max: 20 });
+const pool = instrumentPool(new pg.Pool({ connectionString: required('DATABASE_URL'), max: 20 }));
+// Read-only replica for read routes when configured (performance spec N).
+const readPool = env['DATABASE_URL_REPLICA']
+  ? instrumentPool(new pg.Pool({ connectionString: env['DATABASE_URL_REPLICA'], max: 20 }))
+  : pool;
+const CHANGE_RETENTION_DAYS = Number(env['CHANGE_RETENTION_DAYS'] ?? 30);
 
 const handle = createApi({
   pool,
+  readPool,
   verify: createTokenVerifier({
     issuer: required('OIDC_ISSUER'),
     jwksUrl: required('OIDC_JWKS_URL'),
@@ -48,9 +55,15 @@ const handle = createApi({
   fallbackExtent: fallbackExtentFromEnv(env),
 });
 
-const server = createServer(async (req, res) => {
+const server = createServer((req, res) => {
+  const timing = { db: 0, queries: 0 };
+  void requestTiming.run(timing, () => serve(req, res, timing, performance.now()));
+});
+
+async function serve(req: IncomingMessage, res: ServerResponse, timing: RequestTiming, started: number): Promise<void> {
   // CORS: only the wCAD web app may call the API from a browser.
   res.setHeader('access-control-allow-origin', WEB_ORIGIN);
+  res.setHeader('access-control-expose-headers', 'server-timing');
   res.setHeader('vary', 'origin');
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -58,7 +71,8 @@ const server = createServer(async (req, res) => {
       'access-control-allow-headers': 'authorization, content-type',
       'access-control-max-age': '600',
     });
-    return res.end();
+    res.end();
+    return;
   }
 
   const url = new URL(req.url ?? '/', 'http://localhost');
@@ -66,7 +80,8 @@ const server = createServer(async (req, res) => {
   try {
     body = await readJson(req);
   } catch (err) {
-    return send(res, (err as { status?: number }).status ?? 400, { error: 'bad_request', message: (err as Error).message });
+    send(res, (err as { status?: number }).status ?? 400, { error: 'bad_request', message: (err as Error).message });
+    return;
   }
 
   const response = await handle({
@@ -78,8 +93,18 @@ const server = createServer(async (req, res) => {
     body,
     ip: clientAddress(req),
   });
+  res.setHeader('server-timing', serverTimingHeader(timing, performance.now() - started));
+  if (response.contentType && response.body instanceof Uint8Array) {
+    res.writeHead(response.status, {
+      'content-type': response.contentType,
+      'content-length': String(response.body.length),
+      'cache-control': 'no-store',
+    });
+    res.end(Buffer.from(response.body.buffer, response.body.byteOffset, response.body.byteLength));
+    return;
+  }
   send(res, response.status, response.body);
-});
+}
 
 /**
  * The caller's address for rate limiting. With TRUST_PROXY=1 (the API sits behind the web dev
@@ -132,8 +157,22 @@ async function purgeAudit(): Promise<void> {
     console.warn('[api] audit purge skipped:', (err as Error).message);
   }
 }
+// Change log (performance spec O): keep monthly partitions ahead, compact old months.
+async function maintainChanges(): Promise<void> {
+  try {
+    const n = await asService(pool, async (c) => (await c.query('SELECT app_maintain_changes($1) AS n', [CHANGE_RETENTION_DAYS])).rows[0].n);
+    if (n > 0) console.log(`[api] compacted ${n} month(s) of the change log`);
+  } catch (err) {
+    console.warn('[api] change log maintenance skipped:', (err as Error).message);
+  }
+}
+
 setTimeout(() => void purgeAudit(), 30_000);
-setInterval(() => void purgeAudit(), 24 * 60 * 60_000);
+setTimeout(() => void maintainChanges(), 35_000);
+setInterval(() => {
+  void purgeAudit();
+  void maintainChanges();
+}, 24 * 60 * 60_000);
 
 server.listen(PORT, () => {
   console.log(`[api] listening on :${PORT} (web origin ${WEB_ORIGIN})`);
