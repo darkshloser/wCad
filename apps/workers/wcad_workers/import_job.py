@@ -45,6 +45,7 @@ def finish_import(conn: psycopg.Connection, project_id: int) -> None:
     Each step is best-effort: a database without migration 004 still imports.
     """
     for sql, what in (
+        ("SELECT wcad_refresh_data_extent(%s)", "data extent"),
         ("SELECT wcad_log_bulk_change(%s)", "change log"),
         ("SELECT wcad_optimize_project(%s)", "map-order optimisation"),
     ):
@@ -162,6 +163,19 @@ def run_import_job(conn: psycopg.Connection, queue: JobQueue, job: Job) -> dict:
     }
 
 
+def run_job(conn: psycopg.Connection, queue: JobQueue, job: Job) -> dict:
+    """Runs a claimed job of any kind (import spec §5.3)."""
+    from . import project_import
+
+    if job.kind == "dxf-analyse":
+        return project_import.run_analyse_job(conn, queue, job)
+    if job.kind == "dxf-import":
+        return project_import.run_project_import_job(conn, queue, job)
+    if job.kind == "import-undo":
+        return project_import.run_undo_job(conn, queue, job)
+    return run_import_job(conn, queue, job)
+
+
 def run_once(dsn: Optional[str] = None) -> Optional[dict]:
     """Claims and runs a single job. Returns None when the queue is empty."""
     from .queue import connect
@@ -173,10 +187,14 @@ def run_once(dsn: Optional[str] = None) -> Optional[dict]:
         if job is None:
             return None
         try:
-            return run_import_job(conn, queue, job)
+            return run_job(conn, queue, job)
         except Exception as exc:  # noqa: BLE001 - recorded against the job, then re-raised
             conn.rollback()
-            status = queue.fail(job.id, f"{type(exc).__name__}: {exc}")
+            error = f"{type(exc).__name__}: {exc}"
+            status = queue.fail(job.id, error)
+            from .project_import import record_failure
+
+            record_failure(conn, job, error, status)
             log.exception("job %s failed (now %s)", job.id, status)
             raise
     finally:

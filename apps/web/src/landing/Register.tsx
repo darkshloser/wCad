@@ -24,6 +24,24 @@ const API_URL = (import.meta.env['VITE_API_URL'] as string | undefined) ?? '/api
 const EMPTY: RegistrationInput = { name: '', email: '', organisation: '', password: '', confirm: '', consent: false };
 
 /**
+ * No browser autofill on the text fields. Typing a name that matched a saved address opened the
+ * browser's suggestion list, and that list crashed the whole browser for a user (Brave). A page
+ * cannot fix a browser crash, but it can avoid triggering it:
+ *  - an autocomplete value browsers do not recognise: unlike "off", which Chromium ignores for
+ *    names and addresses, an unknown value makes it treat the field as one it must not fill;
+ *  - the opt-out attributes of the common password managers, which read every form on a page.
+ * Passwords keep "new-password", so password managers can still offer a strong one.
+ */
+const NO_AUTOFILL = {
+  autoComplete: 'wcad-registration',
+  'data-lpignore': 'true', // LastPass
+  'data-1p-ignore': 'true', // 1Password
+  'data-bwignore': 'true', // Bitwarden
+  'data-form-type': 'other', // Dashlane
+  spellCheck: false,
+} as const;
+
+/**
  * Registration (access-control spec §1). The API creates the account in Keycloak and records the
  * consent; wCAD itself never stores the password. Afterwards the user signs in on Keycloak with
  * their email filled in.
@@ -77,20 +95,20 @@ export function Register(props: { onNavigate: (route: Route) => void; onRegister
       </header>
 
       <main className="lp-card-wrap">
-        <form className="lp-card" onSubmit={submit} noValidate aria-labelledby="lp-register-title">
+        <form className="lp-card" onSubmit={submit} noValidate autoComplete="off" aria-labelledby="lp-register-title">
           <h1 id="lp-register-title" className="lp-card-title">
             Create your account
           </h1>
           <p className="lp-card-sub">A project owner grants you access to their drawings.</p>
 
           <Field label="Full name" error={errors.name}>
-            <input autoComplete="name" value={form.name} onChange={(e) => set('name', e.target.value)} />
+            <input {...NO_AUTOFILL} value={form.name} onChange={(e) => set('name', e.target.value)} />
           </Field>
           <Field label="Work email" error={errors.email}>
-            <input type="email" autoComplete="email" placeholder="name@company.com" value={form.email} onChange={(e) => set('email', e.target.value)} />
+            <input type="email" {...NO_AUTOFILL} placeholder="name@company.com" value={form.email} onChange={(e) => set('email', e.target.value)} />
           </Field>
           <Field label="Organisation" optional>
-            <input autoComplete="organization" value={form.organisation} onChange={(e) => set('organisation', e.target.value)} />
+            <input {...NO_AUTOFILL} value={form.organisation} onChange={(e) => set('organisation', e.target.value)} />
           </Field>
           <div className="lp-row">
             <Field label="Password" error={errors.password} hint={`At least ${MIN_PASSWORD_LENGTH} characters`}>

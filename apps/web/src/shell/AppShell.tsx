@@ -47,6 +47,17 @@ export function AppShell(props: { session: AuthSession }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, projectId]);
 
+  // After an import its extent and tile version may have changed (import spec §4).
+  const reloadProject = useCallback(async () => {
+    if (!projectId) return;
+    try {
+      const fresh = await api.project(projectId);
+      setProject((p) => (p && p.id === fresh.id ? fresh : p));
+    } catch {
+      // Keep the current view of the project; the next check tries again.
+    }
+  }, [api, projectId]);
+
   const choose = useCallback((id: string | null) => {
     const url = id ? `/app?project=${encodeURIComponent(id)}` : '/app';
     if (window.location.pathname + window.location.search !== url) window.history.pushState(null, '', url);
@@ -60,7 +71,15 @@ export function AppShell(props: { session: AuthSession }) {
   if (project) {
     return (
       <Suspense fallback={<div className="lp-loading">Loading wCAD…</div>}>
-        <App key={project.id} project={project} api={api} session={props.session} me={me} onSwitchProject={() => choose(null)} />
+        <App
+          key={project.id}
+          project={project}
+          api={api}
+          session={props.session}
+          me={me}
+          onSwitchProject={() => choose(null)}
+          onReloadProject={reloadProject}
+        />
       </Suspense>
     );
   }

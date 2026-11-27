@@ -19,7 +19,7 @@ make test        # run the full test suite in a container
 | 0 | Repo, Docker stack, CI gates, fixture generator | **Done** |
 | 1 | `geo-core` foundations + `GeometryStore` contract + conformance suite | **Done** |
 | 2 | PostGIS store, tile pyramid, tile service with cache tiers, tiled backdrop | **Done** — exit gate partly open, see below |
-| 3 | Streaming DXF import pipeline | **Spine + block instancing done** — upload, LandXML/OGR/CSV pending |
+| 3 | Streaming DXF import pipeline | **Spine, block instancing and import into a project (browser upload, CRS transformation, undo) done** — LandXML/OGR/CSV pending |
 | 4–9 | Editing, metadata, local mode, multi-user, export, hardening | Pending |
 
 281 TypeScript tests and 122 Python tests pass (76 of the Python suites need a database and skip without one).
@@ -350,9 +350,15 @@ make valkey        # valkey-cli
 make clean         # stop and destroy volumes
 ```
 
-The web app discovers its project from the tile service, so after importing just reload
-`http://localhost:5173`. To pin a specific one, use `http://localhost:5173/?project=<id>` — both
-`import` and `seed` print the URL.
+**Importing into a project from the browser** (Owners and Editors): open the project, then
+**Project ▸ Import into this project…**, or drop a `.dxf` on the map. You choose the file's
+coordinate system and whether to bring in attributes; the import runs in the background, and
+**Project ▸ Imports…** shows the report, with Cancel and Undo. See
+`knowledge/import-into-project-spec.md`.
+
+The command-line `import` below creates a **new** project with no members (an administrator adds
+an owner). After importing, open `http://localhost:5173/app?project=<id>`; both `import` and
+`seed` print the id.
 
 **`import` and `seed` are not the same thing.** `import` is the production path: it queues a job,
 streams the file, writes EWKB so coordinates stay bit-exact, reconciles the entity counts, and

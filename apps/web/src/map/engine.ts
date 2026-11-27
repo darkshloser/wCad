@@ -95,6 +95,15 @@ export interface EngineEvents {
   onRequestTool(tool: ToolName): void;
   onElementsChanged(): void;
   onStatus(message: string): void;
+  /**
+   * The project changed wholesale (an import or its undo, possibly by a colleague): the shell
+   * re-reads the project, whose extent and tile version may have changed (import spec §4).
+   */
+  onRemoteReload?(): void;
+  /** Home key: the shell fetches the project's extent and calls fitTo (selection spec §4.3). */
+  onZoomToData?(): void;
+  /** The view settled after a pan or zoom (to remember it per project). */
+  onViewChanged?(view: ViewState): void;
   /** Snapping on/off and the status-bar text (snapping spec §5, §8). */
   onSnapState(state: SnapState): void;
 }
@@ -102,6 +111,15 @@ export interface EngineEvents {
 export interface EngineOptions {
   /** The project's edit counter when opened: tile version (spec M) and change-check start (O). */
   readonly editSeq?: string;
+  /** The project's tile epoch: part of tile addresses (migration 008). */
+  readonly tileEpoch?: string;
+  /** Where to start (a map rebuilt after an import keeps the user's view). */
+  readonly view?: ViewState;
+}
+
+export interface ViewState {
+  readonly center: readonly [number, number];
+  readonly resolution: number;
 }
 
 export interface SnapState {
@@ -330,6 +348,7 @@ export class CadEngine {
           projectId: this.#projectId,
           tileServiceUrl: backdrop.tileServiceUrl,
           ...(options.editSeq !== undefined ? { version: options.editSeq } : {}),
+          ...(options.tileEpoch !== undefined ? { epoch: options.tileEpoch } : {}),
           ...(backdrop.getToken ? { getToken: backdrop.getToken } : {}),
           onTileLoad: (ms) => this.#perf.recordTileLoad(ms),
           onTileError: (e) => {
@@ -350,7 +369,11 @@ export class CadEngine {
     this.#map = new OlMap({
       target,
       layers: layers as never,
-      view: new View({ projection, center, zoom: 14 }),
+      view: new View(
+        options.view
+          ? { projection, center: [options.view.center[0], options.view.center[1]], resolution: options.view.resolution }
+          : { projection, center, zoom: 14 },
+      ),
       controls: [],
     });
 
@@ -388,7 +411,11 @@ export class CadEngine {
 
     this.#map.on('pointermove', this.#onPointerMove);
     this.#map.on('click', this.#onClick);
-    this.#map.on('moveend', () => void this.#syncViewport());
+    this.#map.on('moveend', () => {
+      void this.#syncViewport();
+      const v = this.viewState();
+      if (v) this.#events.onViewChanged?.(v);
+    });
     const viewport = this.#map.getViewport();
     viewport.addEventListener('contextmenu', this.#onContextMenu);
     viewport.addEventListener('pointerdown', this.#onViewportDown);
@@ -401,6 +428,14 @@ export class CadEngine {
     this.#emitSnapState();
     void this.#syncViewport();
     this.#startChangePolling();
+  }
+
+  /** The current view, to restore it in a rebuilt map. */
+  viewState(): ViewState | null {
+    const v = this.#map.getView();
+    const c = v.getCenter();
+    const r = v.getResolution();
+    return c && r ? { center: [c[0]!, c[1]!], resolution: r } : null;
   }
 
   /** The last working-copy load, for the status bar (performance spec §1). */
@@ -617,11 +652,15 @@ export class CadEngine {
     return this.#sketching || this.#arcClicks.length > 0 || chainActive(this.#lineChain);
   }
 
-  zoomToData(): void {
-    const extent = this.#workingSource.getExtent();
-    if (extent && extent.every(Number.isFinite)) {
-      this.#map.getView().fit(extent, { padding: [60, 60, 60, 60], maxZoom: 20 });
-    }
+  /** Size of the map window in pixels, or null before it is laid out. */
+  mapSize(): [number, number] | null {
+    const size = this.#map.getSize();
+    return size && size[0]! > 0 && size[1]! > 0 ? [size[0]!, size[1]!] : null;
+  }
+
+  /** Moves the view to `view` (from viewFit.fitExtent), briefly animated. */
+  fitTo(view: ViewState): void {
+    this.#map.getView().animate({ center: [view.center[0], view.center[1]], resolution: view.resolution, duration: 250 });
   }
 
   dispose(): void {
@@ -1045,6 +1084,12 @@ export class CadEngine {
     }
     const action = keyAction(e.key, tag);
     if (!action) return;
+
+    if (action === 'zoom-data') {
+      e.preventDefault(); // Home would scroll the page
+      this.#events.onZoomToData?.();
+      return;
+    }
 
     if (action === 'toggle-snap') {
       e.preventDefault(); // F3 is the browser's "find next"
@@ -1546,6 +1591,7 @@ export class CadEngine {
       if (r.reload) {
         this.#editSeq = r.seq;
         await this.#reloadViewport();
+        this.#events.onRemoteReload?.();
         return;
       }
       if (r.changes.length === 0) {

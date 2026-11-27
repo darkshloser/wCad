@@ -40,6 +40,7 @@ import {
   ok,
   str,
 } from './http.ts';
+import { type ImportSettings, addImportRoutes, removeProjectUploads } from './imports.ts';
 import { type Directory, KeycloakError } from './keycloak.ts';
 import { CONSENT_VERSION, RateLimiter, parseRegistration } from './registration.ts';
 
@@ -61,6 +62,8 @@ export interface ApiDeps {
   readonly verify: TokenVerifier;
   readonly directory: Directory;
   readonly fallbackExtent: BBox;
+  /** Upload and import settings (import-into-project spec); routes are off without them. */
+  readonly imports?: ImportSettings;
   /** Clock for tests. */
   readonly now?: () => number;
 }
@@ -262,12 +265,17 @@ export function createApi(deps: ApiDeps): (req: ApiRequest) => Promise<ApiRespon
       await inProject(auth, id, 'view', async (c) => {
         const row = (
           await c.query(
-            `SELECT p.id::text AS id, p.name, p.crs_code AS crs, p.created_at, p.edit_seq::text AS "editSeq",
-                    app_permissions(p.id) AS permissions
+            `SELECT p.id::text AS id, p.name, p.crs_code AS crs, p.created_at, p.edit_seq::text AS "editSeq", p.tile_epoch::text AS "tileEpoch",
+                    app_permissions(p.id) AS permissions,
+                    CASE WHEN p.data_extent IS NULL THEN NULL
+                         ELSE ARRAY[ST_XMin(p.data_extent::box3d), ST_YMin(p.data_extent::box3d),
+                                    ST_XMax(p.data_extent::box3d), ST_YMax(p.data_extent::box3d)] END AS "dataExtent"
                FROM projects p WHERE p.id = $1`,
             [id],
           )
         ).rows[0];
+        // Zoom to data (selection spec §4.3): all objects; null for an empty project.
+        if (!(row.permissions as string[]).includes('view_geometry')) row.dataExtent = null;
         // Tile grid parameters, so the client builds the same grid as the tile service.
         let tiling: { srid: number; extent: BBox } | null = null;
         if ((row.permissions as string[]).includes('view_geometry')) {
@@ -299,6 +307,8 @@ export function createApi(deps: ApiDeps): (req: ApiRequest) => Promise<ApiRespon
     });
     registry.invalidate(id);
     forgetRights(id);
+    // Uploaded import files hold the customer's data too (import spec §2.7).
+    if (deps.imports) await removeProjectUploads(deps.imports.objectStore, id);
     return ok({ status: 'deleted' });
   }));
 
@@ -530,6 +540,17 @@ export function createApi(deps: ApiDeps): (req: ApiRequest) => Promise<ApiRespon
     );
     return ok({ erased: n });
   }));
+
+  // ------------------------------------------------------------------------- import into project
+
+  if (deps.imports) {
+    addImportRoutes(
+      router,
+      authed as unknown as Parameters<typeof addImportRoutes>[1],
+      inProject as unknown as Parameters<typeof addImportRoutes>[2],
+      deps.imports,
+    );
+  }
 
   // ------------------------------------------------------------------------- dispatch
 

@@ -186,6 +186,44 @@ export function tileKey(projectId: string, tile: TileCoord, layerIds?: readonly 
   return `${base}?l=${[...layerIds].sort().join(',')}`;
 }
 
+/**
+ * Short fingerprint of a scheme's grid (origin and zoom-0 size). Part of every cache key, so a
+ * project whose extent grows — an import outside it (import spec §4) — gets a new grid AND new
+ * cache keys: tiles cut on the old grid can never be served on the new one.
+ */
+export function gridTag(scheme: TileScheme): string {
+  const s = `${scheme.origin[0]}|${scheme.origin[1]}|${scheme.z0Size}|${scheme.tilePixels}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ c, 0x5bd1e995) >>> 0;
+  }
+  return (h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0')).slice(0, 12);
+}
+
+/**
+ * Cache key of a tile on a specific grid and tile epoch: `<gridTag>-<epoch>:<tileKey>`. The epoch
+ * (projects.tile_epoch) changes with every bulk change — an import or its undo — so every tile
+ * cached before it is never looked up again, however many there are.
+ */
+export function gridTileKey(
+  scheme: TileScheme,
+  projectId: string,
+  tile: TileCoord,
+  layerIds?: readonly string[],
+  epoch: string | number = 0,
+): string {
+  return `${gridTag(scheme)}-${epoch}:${tileKey(projectId, tile, layerIds)}`;
+}
+
+/** The plain tile key inside a grid key (or the key itself when it has no grid tag). */
+export function stripGridTag(key: string): string {
+  const m = /^[0-9a-f]{12}(-\d+)?:/.exec(key);
+  return m ? key.slice(m[0].length) : key;
+}
+
 function assertZoom(scheme: TileScheme, z: number): void {
   if (!Number.isInteger(z) || z < 0 || z > scheme.maxZoom) {
     throw new Error(`Zoom must be an integer in [0, ${scheme.maxZoom}], got ${z}`);

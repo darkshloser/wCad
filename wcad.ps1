@@ -25,6 +25,10 @@ param(
 
     [string]$Project = '',
 
+    # .\wcad.ps1 -h / -Help (and --help, below) list the tasks, like .\wcad.ps1 help.
+    [Alias('h')]
+    [switch]$Help,
+
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$Rest
 )
@@ -104,7 +108,7 @@ function Wait-ForTiles([int]$TimeoutSeconds = 120) {
 # ------------------------------------------------------------------ tasks
 
 $Tasks = [ordered]@{
-    'help'             = 'Show this list'
+    'help'             = 'Show this list (also: -h, --help)'
     'up'               = 'Start the full stack'
     'down'             = 'Stop everything'
     'ps'               = 'Show service status'
@@ -136,6 +140,8 @@ $Tasks = [ordered]@{
     'shell'            = 'Shell into the tooling container'
     'clean'            = 'Stop and remove volumes (destroys local data)'
 }
+
+if ($Help -or $Task -in @('--help', '-help', '/?', '-?')) { $Task = 'help' }
 
 switch ($Task.ToLowerInvariant()) {
 

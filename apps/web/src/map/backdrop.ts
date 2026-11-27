@@ -39,6 +39,11 @@ export interface BackdropOptions {
    * address, so the browser may keep tiles indefinitely: a changed project gets new addresses.
    */
   readonly version?: string;
+  /**
+   * The project's tile epoch (migration 008). Also part of the address: a tile the browser was told
+   * to keep under an earlier address is never reused once the epoch moves.
+   */
+  readonly epoch?: string;
   onTileLoad?(ms: number): void;
   onTileError?(error: TileError): void;
   /** Access token for the Authorization header; tiles are private (access-control spec §4). */
@@ -59,6 +64,7 @@ export function createBackdropLayer(opts: BackdropOptions): VectorTileLayer {
   const query = new URLSearchParams();
   if (opts.layerIds?.length) query.set('layers', opts.layerIds.join(','));
   if (opts.version !== undefined) query.set('v', opts.version);
+  if (opts.epoch !== undefined) query.set('e', opts.epoch);
   const layerQuery = query.size > 0 ? `?${query.toString().replace(/%2C/g, ',')}` : '';
   const format = new MVT();
 

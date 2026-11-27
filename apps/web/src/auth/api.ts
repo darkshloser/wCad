@@ -7,6 +7,7 @@
 
 import type { BBox } from '@wcad/geo-core';
 import type { Permission, Role } from '@wcad/access/permissions';
+import type { ImportStatus } from '../import/importRules.ts';
 
 /** A refused or failed API call, with the server's explanation. */
 export class ApiError extends Error {
@@ -57,6 +58,10 @@ async function reach(url: string, init: RequestInit): Promise<Response> {
 export interface ProjectDetailSeq {
   /** The project's edit counter when it was opened (performance spec M, O). */
   readonly editSeq?: string;
+  /** Tile cache epoch (migration 008): part of tile addresses, changes with every import or undo. */
+  readonly tileEpoch?: string;
+  /** Bounding box of all of the project's objects, for Zoom to data; null when empty. */
+  readonly dataExtent?: BBox | null;
 }
 
 export interface ProjectSummary {
@@ -77,6 +82,60 @@ export interface Member {
   readonly role: Role;
   readonly email: string | null;
   readonly name: string | null;
+}
+
+/** Quick-scan result of an uploaded file (import spec §1.1 step 2). */
+export interface ImportAnalysis {
+  readonly objects: number;
+  readonly types: Readonly<Record<string, number>>;
+  readonly unsupported: Readonly<Record<string, number>>;
+  readonly layers: ReadonlyArray<{ name: string; objects: number; action: 'merge' | 'new'; projectLayer: string }>;
+  readonly extent: BBox | null;
+  readonly attributes: { readonly objects: number; readonly fields: readonly string[] };
+  readonly scanSeconds: number;
+}
+
+export interface ImportReport {
+  readonly imported?: number;
+  readonly seen?: number;
+  readonly unsupported?: Readonly<Record<string, number>>;
+  readonly failed?: Readonly<Record<string, number>>;
+  readonly errors?: ReadonlyArray<{ type: string; reason: string; handle: string | null }>;
+  readonly degraded?: number;
+  readonly withAttributes?: number;
+  readonly attributeErrors?: number;
+  readonly attributesImported?: boolean;
+  readonly transformation?: { from: string; to: string } | null;
+  readonly curvesAsPolylines?: number;
+  readonly layersCreated?: readonly string[];
+  readonly extent?: BBox | null;
+  readonly gridChanged?: boolean;
+  readonly suggestOptimize?: boolean;
+  readonly durationSeconds?: number;
+  readonly cancelled?: boolean;
+  readonly removed?: number;
+  readonly undo?: { removed: number; kept: number; keepEdited: boolean };
+  readonly error?: string;
+}
+
+export interface ImportInfo {
+  readonly id: string;
+  readonly fileName: string;
+  readonly fileBytes: number;
+  readonly status: ImportStatus;
+  readonly analysis: ImportAnalysis | null;
+  readonly sourceCrs: string | null;
+  readonly targetCrs: string;
+  readonly report: ImportReport | null;
+  readonly cancelRequested: boolean;
+  readonly fileKept: boolean;
+  readonly createdByName: string | null;
+  readonly createdAt: string;
+  readonly startedAt: string | null;
+  readonly finishedAt: string | null;
+  readonly undoneByName: string | null;
+  readonly undoneAt: string | null;
+  readonly progress: { readonly stage: string | null; readonly done: number; readonly total: number };
 }
 
 export interface Me {
@@ -116,6 +175,17 @@ export class Api {
   createProject = (name: string, crs: string) => this.post<{ id: string }>('/projects', { name, crs });
   members = async (id: string) => (await this.get<{ members: Member[] }>(`/projects/${id}/members`)).members;
   groups = async (id: string) => (await this.get<{ groups: string[] }>(`/projects/${id}/groups`)).groups;
+
+  // Import into the current project (knowledge/import-into-project-spec.md).
+  imports = async (projectId: string) => (await this.get<{ imports: ImportInfo[] }>(`/projects/${projectId}/imports`)).imports;
+  importInfo = (projectId: string, importId: string) => this.get<ImportInfo>(`/projects/${projectId}/imports/${importId}`);
+  startImport = (projectId: string, importId: string, sourceCrs: string, attributes: boolean) =>
+    this.post<{ status: string }>(`/projects/${projectId}/imports/${importId}/start`, { sourceCrs, attributes });
+  cancelImport = (projectId: string, importId: string) => this.post<{ status: string }>(`/projects/${projectId}/imports/${importId}/cancel`, {});
+  undoPreview = (projectId: string, importId: string) =>
+    this.get<{ objects: number; edited: number }>(`/projects/${projectId}/imports/${importId}/undo-preview`);
+  undoImport = (projectId: string, importId: string, keepEdited: boolean) =>
+    this.post<{ status: string }>(`/projects/${projectId}/imports/${importId}/undo`, { keepEdited });
 
   /** Absolute API address for a path (used by the working-copy loader, which fetches itself). */
   url(path: string): string {

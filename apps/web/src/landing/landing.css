@@ -106,9 +106,10 @@
 .lp-card {
   width: 100%; max-width: 460px;
   padding: 40px 40px 30px;
-  background: rgba(10, 13, 17, 0.82);
+  /* Nearly opaque instead of a blurred "glass" (backdrop-filter): browser popups such as autofill
+     drawn over a blurred, animated background have crashed some browsers' graphics. */
+  background: rgba(10, 13, 17, 0.94);
   border: 1px solid var(--lp-line);
-  backdrop-filter: blur(6px);
 }
 .lp-card-title { margin: 0; font-weight: 300; font-size: 30px; letter-spacing: -0.01em; }
 .lp-card-sub { margin: 8px 0 28px; color: var(--lp-muted); font-size: 14px; }

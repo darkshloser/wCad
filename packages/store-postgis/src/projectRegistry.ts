@@ -25,7 +25,12 @@ export interface ProjectInfo {
   readonly crs: string;
   readonly srid: number;
   readonly extent: BBox;
+  /** Planner estimate of live objects (cheap); exact counts on 10M rows take seconds. */
   readonly elementCount: number;
+  /** Tile cache epoch: bumped by every bulk change, part of the tile cache key (migration 008). */
+  readonly tileEpoch: string;
+  /** The project's edit counter when this was read: the tile route re-reads when a client is ahead. */
+  readonly editSeq: string;
 }
 
 const SCHEME_TTL_MS = 60_000;
@@ -74,12 +79,10 @@ export class ProjectRegistry {
               p.name                AS name,
               p.crs_code            AS crs,
               Box2D(p.extent::geometry)::text AS extent_text,
-              COALESCE(c.n, 0)::int AS element_count
+              GREATEST(COALESCE((SELECT c.reltuples FROM pg_class c WHERE c.relname = 'elements_p' || p.id), 0), 0)::bigint AS element_count,
+              p.tile_epoch::text    AS tile_epoch,
+              p.edit_seq::text      AS edit_seq
          FROM projects p
-         LEFT JOIN LATERAL (
-           SELECT count(*) AS n FROM elements e
-            WHERE e.project_id = p.id AND e.deleted_at IS NULL
-         ) c ON true
         ORDER BY p.id DESC`,
     );
     return rows.map((r) => this.#toInfo(r));
@@ -89,17 +92,17 @@ export class ProjectRegistry {
     const cached = this.#cache.get(projectId);
     if (cached && Date.now() - cached.at < SCHEME_TTL_MS) return cached;
 
+    // No COUNT(*) here: this runs whenever a project is opened or its cache entry expires, and
+    // counting a 10M-object partition takes seconds. The planner's estimate is enough for display.
     const { rows } = await db.query(
       `SELECT p.id::text            AS id,
               p.name                AS name,
               p.crs_code            AS crs,
               Box2D(p.extent::geometry)::text AS extent_text,
-              COALESCE(c.n, 0)::int AS element_count
+              GREATEST(COALESCE((SELECT c.reltuples FROM pg_class c WHERE c.relname = 'elements_p' || p.id), 0), 0)::bigint AS element_count,
+              p.tile_epoch::text    AS tile_epoch,
+              p.edit_seq::text      AS edit_seq
          FROM projects p
-         LEFT JOIN LATERAL (
-           SELECT count(*) AS n FROM elements e
-            WHERE e.project_id = p.id AND e.deleted_at IS NULL
-         ) c ON true
         WHERE p.id = $1::bigint`,
       [projectId],
     );
@@ -131,7 +134,9 @@ export class ProjectRegistry {
       crs,
       srid: sridFromCrs(crs),
       extent,
-      elementCount: (row['element_count'] as number) ?? 0,
+      elementCount: Number(row['element_count'] ?? 0),
+      tileEpoch: String(row['tile_epoch'] ?? '0'),
+      editSeq: String(row['edit_seq'] ?? '0'),
     };
   }
 }

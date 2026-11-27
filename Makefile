@@ -12,8 +12,27 @@ FILE ?= fixtures/small.dxf
         flush-tiles test-workers import import-bench migrate migrate-status clean keycloak-logs keycloak-reset \
         optimize prepare-tiles
 
-help:
-	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
+.DEFAULT_GOAL := help
+
+# `make --help` belongs to make itself (its own options) and cannot be changed by a Makefile;
+# `make` or `make help` lists this project's commands. Every target documents itself with `## text`
+# after its name; `## ---- name` lines start a group.
+ifeq ($(OS),Windows_NT)
+# Windows usually has no awk (and may have no sh): list the commands with PowerShell instead.
+help: ## List all commands (also: plain `make`)
+	@powershell -NoProfile -ExecutionPolicy Bypass -File tools/make-help.ps1 Makefile
+else
+help: ## List all commands (also: plain `make`)
+	@echo ""
+	@echo "  wCAD commands   (usage: make <command> [VAR=value])"
+	@awk 'BEGIN {FS = ":.*?## "} \
+	  /^## -+ [a-z]/ { sub(/^## -+ /, ""); printf "\n  \033[1m%s\033[0m\n", $$0; next } \
+	  /^[a-zA-Z0-9_-]+:.*?## / && !seen[$$1]++ { printf "    \033[36m%-18s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+	@echo ""
+	@echo "  Variables: FILE=fixtures/small.dxf (seed, import)   PROJECT=<id> (optimize, prepare-tiles)"
+	@echo "  First run: make up && make fixtures && make seed FILE=fixtures/blocks.dxf"
+	@echo ""
+endif
 
 ## ---------------------------------------------------------------- stack
 
@@ -102,7 +121,7 @@ import-bench: ## Phase 3 exit gate: import 10M entities against the budgets
 	$(COMPOSE) run --build --rm workers python -m wcad_workers.main import \
 		--file /fixtures/large.dxf --name large-import-bench --budgets
 
-## ---------------------------------------------------------------- measurement
+## ---------------------------------------------------------------- database, tiles and maintenance
 
 migrate: ## Apply pending schema migrations
 	$(COMPOSE) run --rm workers python -m wcad_workers.migrate

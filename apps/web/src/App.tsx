@@ -7,6 +7,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  type BBox,
   CoordinateInputError,
   type Coord3,
   defaultRegistry,
@@ -15,7 +16,7 @@ import {
   resolveInput,
 } from '@wcad/geo-core';
 import type { ElementRecord } from '@wcad/store-contract';
-import { CadEngine, type ContextMenuRequest, type ToolName } from './map/engine.ts';
+import { CadEngine, type ContextMenuRequest, type ToolName, type ViewState } from './map/engine.ts';
 import { type ViewSettings, loadViewSettings, saveViewSettings } from './viewSettings.ts';
 import { loadSnapModes, saveSnapModes } from './snapSettings.ts';
 import type { SnapMode } from './map/snapping.ts';
@@ -27,12 +28,32 @@ import { CommandLine } from './components/CommandLine.tsx';
 import { type NetSnapshot, StatusBar } from './components/StatusBar.tsx';
 import { TopBar } from './shell/TopBar.tsx';
 import { MembersPanel } from './shell/MembersPanel.tsx';
+import { ImportDialog } from './shell/ImportDialog.tsx';
+import { ImportsPanel } from './shell/ImportsPanel.tsx';
+import { STATUS_LABEL, isActive, progressPercent } from './import/importRules.ts';
+import { fitExtent, isZoomExtentsCommand, parseSavedView, savedViewKey } from './map/viewFit.ts';
 import { type Api, type Me, type ProjectDetail, apiTimings } from './auth/api.ts';
 import type { AuthSession } from './auth/oidc.ts';
 import { RemoteStore } from './auth/RemoteStore.ts';
 
 /** Tile service location; the backdrop is shown only when it is configured. */
 const TILE_SERVICE_URL = (import.meta.env['VITE_TILE_SERVICE_URL'] as string | undefined) ?? '';
+
+/** Where this browser last left a project (selection spec §4.3). */
+function loadView(projectId: string): ViewState | null {
+  try {
+    return parseSavedView(browserStorage()?.getItem(savedViewKey(projectId)) ?? null);
+  } catch {
+    return null;
+  }
+}
+function saveView(projectId: string, view: ViewState): void {
+  try {
+    browserStorage()?.setItem(savedViewKey(projectId), JSON.stringify(view));
+  } catch {
+    // Storage full or blocked: the next visit fits the data instead.
+  }
+}
 
 /** localStorage, or undefined where merely touching it throws (some privacy modes). */
 function browserStorage(): Storage | undefined {
@@ -49,6 +70,8 @@ export interface AppProps {
   readonly session: AuthSession;
   readonly me: Me;
   readonly onSwitchProject: () => void;
+  /** Re-reads the project (after an import its extent and tile version may have changed). */
+  readonly onReloadProject?: () => Promise<void>;
 }
 
 /**
@@ -59,7 +82,7 @@ export interface AppProps {
  * screen mirrors those rights — read-only roles get no drawing tools, a Geometry viewer sees no
  * attributes — but that is convenience; the server is the enforcement.
  */
-export function App({ project, api, session, me, onSwitchProject }: AppProps) {
+export function App({ project, api, session, me, onSwitchProject, onReloadProject }: AppProps) {
   const mapRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<CadEngine | null>(null);
   const storeRef = useRef<RemoteStore | null>(null);
@@ -69,6 +92,15 @@ export function App({ project, api, session, me, onSwitchProject }: AppProps) {
   const canManage = perms.includes('manage');
   const canSeeGeometry = perms.includes('view_geometry');
   const [membersOpen, setMembersOpen] = useState(false);
+  // Import into the current project (knowledge/import-into-project-spec.md).
+  const [importOpen, setImportOpen] = useState<{ file: File | null } | null>(null);
+  const [importsOpen, setImportsOpen] = useState(false);
+  const [importChip, setImportChip] = useState<string | null>(null);
+  const [trackImports, setTrackImports] = useState(0);
+  const lastView = useRef<ViewState | null>(null);
+  // Zoom to data (selection spec §4.3): a fit waiting for the next map, and imports I started.
+  const pendingFit = useRef<BBox | null>(null);
+  const myImports = useRef(new Set<string>());
   const propertiesRequest = useRef<string | null>(null);
 
   // A project has exactly one CRS; data is never implicitly reprojected (architecture doc §9).
@@ -129,11 +161,28 @@ export function App({ project, api, session, me, onSwitchProject }: AppProps) {
           setSnapLabel(state.label);
           setSnapEnabled(state.enabled);
         },
+        // A colleague's import or undo: re-read the project (extent, tile version).
+        onRemoteReload: () => void onReloadProject?.(),
+        onZoomToData: () => void zoomToDataRef.current(),
+        onViewChanged: (v) => saveView(project.id, v),
       },
       TILE_SERVICE_URL && project.tiling
         ? { tileServiceUrl: TILE_SERVICE_URL, projectExtent: project.tiling.extent, getToken: () => session.accessToken() }
         : undefined,
-      project.editSeq !== undefined ? { editSeq: project.editSeq } : {},
+      {
+        ...(project.editSeq !== undefined ? { editSeq: project.editSeq } : {}),
+        ...(project.tileEpoch !== undefined ? { tileEpoch: project.tileEpoch } : {}),
+        ...(() => {
+          // Where the map opens (spec §4.3): an import's objects just after it finished; else the
+          // view before a rebuild; else where this browser last left the project; else, the first
+          // time, all of the project's objects; an empty project keeps the default.
+          const size: [number, number] = [mapRef.current!.clientWidth, mapRef.current!.clientHeight];
+          const fit = pendingFit.current ? fitExtent(pendingFit.current, size) : null;
+          pendingFit.current = null;
+          const v = fit ?? lastView.current ?? loadView(project.id) ?? fitExtent(project.dataExtent ?? null, size);
+          return v ? { view: v } : {};
+        })(),
+      },
     );
     engineRef.current = engine;
     engine.setReadOnly(!canEdit);
@@ -144,13 +193,64 @@ export function App({ project, api, session, me, onSwitchProject }: AppProps) {
     setStatus(`Project "${project.name}" — ${canEdit ? 'you can edit' : 'read-only for your role'}.`);
 
     return () => {
+      lastView.current = engine.viewState();
       engine.dispose();
       store.dispose();
       engineRef.current = null;
     };
-    // One map per project. The CRS belongs to the project, so it cannot change underneath.
+    // One map per project, rebuilt (keeping the view) when an import changed its extent or tile
+    // version (import spec §4). The CRS belongs to the project, so it cannot change underneath.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [project.id]);
+  }, [project.id, project.editSeq, project.tileEpoch, JSON.stringify(project.tiling?.extent ?? null)]);
+
+  // Running imports: the top-bar chip, and a project refresh when one finishes (spec §1.2).
+  useEffect(() => {
+    let stop = false;
+    let timer: number | undefined;
+    const active = new Set<string>();
+    const tick = async () => {
+      try {
+        const list = await api.imports(project.id);
+        if (stop) return;
+        const running = list.filter((i) => isActive(i.status));
+        const finished = [...active].filter((id) => !running.some((i) => i.id === id));
+        active.clear();
+        for (const i of running) active.add(i.id);
+        const first = running[0];
+        if (first) {
+          const pct = progressPercent(first.progress.done, first.progress.total);
+          setImportChip(`${STATUS_LABEL[first.status]} ${first.fileName}${pct !== null && first.status !== 'analysing' ? ` — ${pct} %` : ''}${running.length > 1 ? ` (+${running.length - 1})` : ''}`);
+        } else setImportChip(null);
+        if (finished.length > 0) {
+          const done = list.find((i) => i.id === finished[0]);
+          // My own successful import: show its objects (spec §4.3). A colleague's never moves the view.
+          const mine = done && done.status === 'succeeded' && myImports.current.has(done.id) && done.report?.extent;
+          if (mine) {
+            pendingFit.current = done.report!.extent!;
+            window.setTimeout(() => (pendingFit.current = null), 10_000);
+            setStatus(`Import “${done.fileName}”: imported. Showing the imported data — Zoom to data (Home) shows the whole project.`);
+          } else if (done) setStatus(`Import “${done.fileName}”: ${STATUS_LABEL[done.status].toLowerCase()}.`);
+          await onReloadProject?.();
+          engineRef.current?.refresh();
+          // When the map was not rebuilt (same extent and version), fit the current one.
+          if (mine && pendingFit.current) {
+            const engine = engineRef.current;
+            const fit = engine ? fitExtent(pendingFit.current, engine.mapSize() ?? [0, 0]) : null;
+            if (fit) engine!.fitTo(fit);
+            pendingFit.current = null;
+          }
+        }
+        if (running.length > 0) timer = window.setTimeout(() => void tick(), 2000);
+      } catch {
+        if (!stop) timer = window.setTimeout(() => void tick(), 10_000);
+      }
+    };
+    void tick();
+    return () => {
+      stop = true;
+      window.clearTimeout(timer);
+    };
+  }, [api, project.id, trackImports, onReloadProject]);
 
   useEffect(() => {
     // Read-only roles have no drawing tools (the toolbar disables them too).
@@ -201,8 +301,38 @@ export function App({ project, api, session, me, onSwitchProject }: AppProps) {
     setMenu(null);
   }, [tool]);
 
+  // Zoom to data (selection spec §4.3): the server's extent of all objects, fresh each time.
+  const zoomToData = useCallback(
+    async (extent?: BBox | null) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      let box = extent;
+      if (box === undefined) {
+        try {
+          box = (await api.project(project.id)).dataExtent ?? null;
+        } catch (err) {
+          setStatus(`Could not read the project's extent: ${(err as Error).message}`);
+          return;
+        }
+      }
+      const fit = fitExtent(box, engine.mapSize() ?? [0, 0]);
+      if (!fit) {
+        setStatus('The project has no objects yet.');
+        return;
+      }
+      engine.fitTo(fit);
+    },
+    [api, project.id],
+  );
+  const zoomToDataRef = useRef(zoomToData);
+  zoomToDataRef.current = zoomToData;
+
   const submitCoordinate = useCallback(
     (text: string) => {
+      if (isZoomExtentsCommand(text)) {
+        void zoomToData();
+        return;
+      }
       try {
         const parsed = parseCoordinateInput(text);
         const point = resolveInput(parsed, lastPoint);
@@ -213,7 +343,7 @@ export function App({ project, api, session, me, onSwitchProject }: AppProps) {
         else throw err;
       }
     },
-    [lastPoint],
+    [lastPoint, zoomToData],
   );
 
   const openProperties = useCallback(async (id: string) => {
@@ -268,6 +398,9 @@ export function App({ project, api, session, me, onSwitchProject }: AppProps) {
           const data = await api.get<unknown>('/me/export');
           downloadJson('wcad-my-data.json', data);
         }}
+        {...(canEdit ? { onImport: () => setImportOpen({ file: null }) } : {})}
+        onImports={() => setImportsOpen(true)}
+        importChip={importChip}
       />
       <Toolbar
         tool={tool}
@@ -279,7 +412,7 @@ export function App({ project, api, session, me, onSwitchProject }: AppProps) {
         onBasemap={(on) => updateView({ basemap: on })}
         onFinish={() => engineRef.current?.finishDrawing()}
         onAbort={() => engineRef.current?.abortDrawing()}
-        onZoomToData={() => engineRef.current?.zoomToData()}
+        onZoomToData={() => void zoomToData()}
         snap={{
           enabled: snapEnabled,
           modes: snapModes,
@@ -294,6 +427,16 @@ export function App({ project, api, session, me, onSwitchProject }: AppProps) {
           ref={mapRef}
           onPointerDown={(e) => {
             if (e.button === 0) setMenu(null);
+          }}
+          // Dropping a DXF on the map opens the import dialog with it (import spec §1.1).
+          onDragOver={(e) => {
+            if (canEdit && e.dataTransfer.types.includes('Files')) e.preventDefault();
+          }}
+          onDrop={(e) => {
+            const file = e.dataTransfer.files[0];
+            if (!canEdit || !file) return;
+            e.preventDefault();
+            setImportOpen({ file });
           }}
         />
         {menu?.kind === 'object' && (
@@ -328,6 +471,31 @@ export function App({ project, api, session, me, onSwitchProject }: AppProps) {
         />
         {membersOpen && (
           <MembersPanel api={api} project={project} me={me} canManage={canManage} onClose={() => setMembersOpen(false)} />
+        )}
+        {importOpen && (
+          <ImportDialog
+            api={api}
+            project={project}
+            initialFile={importOpen.file}
+            onClose={() => setImportOpen(null)}
+            onStarted={(id) => {
+              myImports.current.add(id);
+              setTrackImports((n) => n + 1);
+            }}
+          />
+        )}
+        {importsOpen && (
+          <ImportsPanel
+            api={api}
+            project={project}
+            canEdit={canEdit}
+            onClose={() => setImportsOpen(false)}
+            onChanged={() => setTrackImports((n) => n + 1)}
+            onZoomTo={(extent) => {
+              setImportsOpen(false);
+              void zoomToData(extent);
+            }}
+          />
         )}
       </div>
 

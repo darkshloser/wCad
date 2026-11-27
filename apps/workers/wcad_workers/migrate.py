@@ -100,6 +100,10 @@ def apply(conn: psycopg.Connection, path: Path) -> None:
     conn.commit()
 
 
+# Session-level advisory lock key held while migrating; released when the connection closes.
+MIGRATION_LOCK = 727_001
+
+
 def migrate(dsn: Optional[str] = None, directory: Optional[Path] = None) -> int:
     resolved_dir = find_migrations_dir(directory)
     if resolved_dir is None:
@@ -108,6 +112,11 @@ def migrate(dsn: Optional[str] = None, directory: Optional[Path] = None) -> int:
 
     conn = psycopg.connect(dsn or os.environ["DATABASE_URL"])
     try:
+        # Workers migrate on start, so several may try at once (docker compose --scale workers=N):
+        # one runs the migrations, the others wait here and then find nothing pending.
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK,))
+        conn.commit()
         ensure_migrations_table(conn)
         todo = pending(conn, resolved_dir)
 

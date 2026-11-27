@@ -136,7 +136,7 @@ function samePoint(a: XY, b: XY): boolean {
 }
 
 /** Keys the map reacts to. Ignored while the user is typing in a field. */
-export type KeyAction = 'finish' | 'cancel' | 'undo-vertex' | 'delete' | 'toggle-snap' | null;
+export type KeyAction = 'finish' | 'cancel' | 'undo-vertex' | 'delete' | 'toggle-snap' | 'zoom-data' | null;
 
 export function keyAction(key: string, targetTag: string | undefined): KeyAction {
   const tag = (targetTag ?? '').toUpperCase();
@@ -148,5 +148,6 @@ export function keyAction(key: string, targetTag: string | undefined): KeyAction
   if (key === 'Backspace') return 'undo-vertex';
   if (key === 'Delete') return 'delete';
   if (key === 'F3') return 'toggle-snap';
+  if (key === 'Home') return 'zoom-data';
   return null;
 }

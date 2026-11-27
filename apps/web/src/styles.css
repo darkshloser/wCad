@@ -192,3 +192,36 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .picker-create-row { display: flex; gap: 8px; flex-wrap: wrap; }
 .picker-create-row input { flex: 1; min-width: 200px; }
 .lp-loading--error { flex-direction: column; gap: 12px; }
+
+/* ---- Import into the current project (knowledge/import-into-project-spec.md). ---- */
+.import-dialog { width: min(720px, 94vw); }
+.import-step h3, .import-confirm h3 { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; margin: 16px 0 6px; }
+.import-drop { border: 1px dashed var(--border); border-radius: 6px; padding: 28px; text-align: center; }
+.import-drop.over { border-color: #f6ad55; background: rgba(246, 173, 85, 0.06); }
+.primary-button { display: inline-block; padding: 6px 14px; border-radius: 4px; background: #2b6cb0; color: #fff; cursor: pointer; }
+.import-progress { margin: 10px 0; }
+.import-bar { height: 8px; background: #1a222d; border-radius: 4px; overflow: hidden; }
+.import-bar span { display: block; height: 100%; background: #2b6cb0; transition: width 0.3s; }
+.import-bar.indeterminate span { animation: import-slide 1.2s ease-in-out infinite; }
+@keyframes import-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+.import-table { width: 100%; border-collapse: collapse; font-size: 12px; margin: 4px 0; }
+.import-table td { padding: 3px 6px; border-top: 1px solid var(--border); }
+.import-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.import-table tr.warn td, .import-table td.new { color: #f6ad55; }
+.import-table td.merge { color: var(--muted); }
+.import-note { color: #f6ad55; font-size: 12px; }
+.import-check { display: flex; gap: 8px; align-items: flex-start; }
+.import-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; flex-wrap: wrap; }
+button.danger { background: #9b2c2c; color: #fff; border-color: #9b2c2c; }
+.import-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 2px 10px; border-radius: 12px; border: 1px solid #2b6cb0; background: rgba(43, 108, 176, 0.15); }
+.import-chip-dot { width: 7px; height: 7px; border-radius: 50%; background: #63b3ed; animation: import-pulse 1s ease-in-out infinite alternate; }
+@keyframes import-pulse { from { opacity: 0.3; } to { opacity: 1; } }
+.imports { width: min(820px, 94vw); }
+.imports-table .link { background: transparent; border: 0; padding: 0; color: var(--text); text-decoration: underline; cursor: pointer; text-align: left; }
+.import-status { white-space: nowrap; font-size: 12px; }
+.import-status.s-failed, .import-status.s-analysis_failed { color: #fc8181; }
+.import-status.s-succeeded { color: #68d391; }
+.import-status.s-running, .import-status.s-undoing, .import-status.s-analysing, .import-status.s-queued { color: #63b3ed; }
+.import-report { font-size: 12px; margin-top: 6px; }
+.import-report p { margin: 3px 0; }
+.import-confirm { margin-top: 14px; padding: 12px; border: 1px solid #9b2c2c; border-radius: 6px; background: rgba(155, 44, 44, 0.08); }

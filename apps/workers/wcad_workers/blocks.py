@@ -227,11 +227,21 @@ class BlockLibrary:
     revisited to fill in an id it could not know yet.
     """
 
-    def __init__(self, conn: psycopg.Connection, project_id: int, srid: int) -> None:
+    def __init__(self, conn: psycopg.Connection, project_id: int, srid: int, keep_existing_as: Optional[str] = None) -> None:
         self._conn = conn
         self._project_id = project_id
         self._srid = srid
         self._ids: dict[str, int] = {}
+        # Import into an existing project (import spec): a block name the project already has is
+        # stored under "NAME [keep_existing_as]" instead of redefining the project's own block —
+        # which would silently change every existing insertion of it. Maps file name -> stored name.
+        self._renamed: dict[str, str] = {}
+        self._existing: set[str] = set()
+        if keep_existing_as:
+            with conn.cursor() as cur:
+                cur.execute("SELECT name FROM block_definitions WHERE project_id = %s", (project_id,))
+                self._existing = {str(r[0]) for r in cur.fetchall()}
+        self._suffix = keep_existing_as
         self._bboxes: dict[str, tuple[float, float, float, float]] = {}
         self._base_points: dict[str, tuple[float, float]] = {}
 
@@ -269,6 +279,10 @@ class BlockLibrary:
         """Encodes one definition and remembers what the import path needs about it."""
         geometry = definition_geometry(definition, self._srid)
         bbox = definition_bbox(definition)
+        stored_name = definition.name
+        if self._suffix and definition.name in self._existing:
+            stored_name = f"{definition.name} [{self._suffix}]"
+            self._renamed[definition.name] = stored_name
 
         self._base_points[definition.name] = definition.base_point
         if bbox:
@@ -276,7 +290,7 @@ class BlockLibrary:
 
         return (
             self._project_id,
-            definition.name,
+            stored_name,
             geometry.hex() if geometry else None,
             f"BOX({bbox[0]!r} {bbox[1]!r},{bbox[2]!r} {bbox[3]!r})" if bbox else None,
             list(definition.base_point),
@@ -317,7 +331,7 @@ class BlockLibrary:
             self._ids = {name: int(block_id) for name, block_id in cur.fetchall()}
 
     def id_for(self, name: str) -> Optional[int]:
-        return self._ids.get(name)
+        return self._ids.get(self._renamed.get(name, name))
 
     def bbox_for(self, name: str) -> Optional[tuple[float, float, float, float]]:
         return self._bboxes.get(name)

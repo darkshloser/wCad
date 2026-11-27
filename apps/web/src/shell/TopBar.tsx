@@ -26,6 +26,11 @@ export function TopBar(props: {
   onMembers: () => void;
   onSignOut: () => void;
   onExportMyData: () => void;
+  /** Shown to people who may edit (import spec §1.1). */
+  onImport?: () => void;
+  onImports: () => void;
+  /** A running import or undo, shown as a chip that opens the Imports panel. */
+  importChip?: string | null;
 }) {
   const role = roleFromPermissions(props.project.permissions);
   return (
@@ -45,12 +50,25 @@ export function TopBar(props: {
             <button role="menuitem" onClick={() => (close(), props.onMembers())}>
               Members…
             </button>
+            {props.onImport && (
+              <button role="menuitem" onClick={() => (close(), props.onImport!())}>
+                Import into this project…
+              </button>
+            )}
+            <button role="menuitem" onClick={() => (close(), props.onImports())}>
+              Imports…
+            </button>
             <button role="menuitem" onClick={() => (close(), props.onSwitchProject())}>
               Switch project
             </button>
           </>
         )}
       </Dropdown>
+      {props.importChip && (
+        <button className="import-chip" onClick={props.onImports} title="Open the project's imports">
+          <span className="import-chip-dot" aria-hidden="true" /> {props.importChip}
+        </button>
+      )}
       <span className="topbar-spacer" />
       <Dropdown label={<span>{props.me.name ?? props.me.email ?? 'Account'}</span>} ariaLabel="Account" align="right">
         {(close) => (

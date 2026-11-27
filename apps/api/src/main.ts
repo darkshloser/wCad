@@ -10,6 +10,7 @@ import pg from 'pg';
 import { asService, createTokenVerifier } from '@wcad/access';
 import { fallbackExtentFromEnv } from '@wcad/store-postgis';
 import { createApi } from './app.ts';
+import { DEFAULT_CHUNK_BYTES, DEFAULT_MAX_BYTES, expireImportFiles } from './imports.ts';
 import { KeycloakAdmin } from './keycloak.ts';
 import { type RequestTiming, instrumentPool, requestTiming, serverTimingHeader } from './timing.ts';
 
@@ -38,7 +39,20 @@ const readPool = env['DATABASE_URL_REPLICA']
   : pool;
 const CHANGE_RETENTION_DAYS = Number(env['CHANGE_RETENTION_DAYS'] ?? 30);
 
+// Import into the current project (knowledge/import-into-project-spec.md §2.7).
+const OBJECT_STORE = env['OBJECT_STORE_PATH'] ?? '/var/lib/wcad/objects';
+const IMPORT_FILE_RETENTION_DAYS = Number(env['IMPORT_FILE_RETENTION_DAYS'] ?? 5);
+const UPLOAD_INCOMPLETE_HOURS = Number(env['UPLOAD_INCOMPLETE_HOURS'] ?? 4);
+const IMPORT_MAX_BYTES = Number(env['IMPORT_MAX_BYTES'] ?? DEFAULT_MAX_BYTES);
+const IMPORT_DELETE_FILE_ON_SUCCESS = !/^(false|0|no|off)$/i.test(env['IMPORT_DELETE_FILE_ON_SUCCESS'] ?? 'true');
+
 const handle = createApi({
+  imports: {
+    objectStore: OBJECT_STORE,
+    maxBytes: IMPORT_MAX_BYTES,
+    chunkBytes: DEFAULT_CHUNK_BYTES,
+    deleteWhenDone: IMPORT_DELETE_FILE_ON_SUCCESS,
+  },
   pool,
   readPool,
   verify: createTokenVerifier({
@@ -67,8 +81,8 @@ async function serve(req: IncomingMessage, res: ServerResponse, timing: RequestT
   res.setHeader('vary', 'origin');
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
-      'access-control-allow-methods': 'GET, POST, PATCH, DELETE, OPTIONS',
-      'access-control-allow-headers': 'authorization, content-type',
+      'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+      'access-control-allow-headers': 'authorization, content-type, x-chunk-sha256',
       'access-control-max-age': '600',
     });
     res.end();
@@ -140,6 +154,11 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
     chunks.push(chunk as Buffer);
   }
   if (size === 0) return undefined;
+  // Upload chunks (import spec §5.2) arrive as raw bytes.
+  if ((req.headers['content-type'] ?? '').startsWith('application/octet-stream')) {
+    const buf = Buffer.concat(chunks);
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
   try {
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } catch {
@@ -166,6 +185,18 @@ async function maintainChanges(): Promise<void> {
     console.warn('[api] change log maintenance skipped:', (err as Error).message);
   }
 }
+
+// Uploaded import files (import spec §2.7): every hour.
+async function expireUploads(): Promise<void> {
+  try {
+    const n = await asService(pool, (c) => expireImportFiles(c, OBJECT_STORE, IMPORT_FILE_RETENTION_DAYS, UPLOAD_INCOMPLETE_HOURS));
+    if (n > 0) console.log(`[api] removed ${n} expired upload(s)`);
+  } catch (err) {
+    console.warn('[api] upload clean-up skipped:', (err as Error).message);
+  }
+}
+setTimeout(() => void expireUploads(), 40_000);
+setInterval(() => void expireUploads(), 60 * 60_000);
 
 setTimeout(() => void purgeAudit(), 30_000);
 setTimeout(() => void maintainChanges(), 35_000);

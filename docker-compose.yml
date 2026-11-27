@@ -161,6 +161,11 @@ services:
       # Change log retention (performance spec O). Optional read replica for read routes (N):
       # DATABASE_URL_REPLICA: postgres://wcad_app:...@replica:5432/wcad
       CHANGE_RETENTION_DAYS: ${CHANGE_RETENTION_DAYS:-30}
+      # Import into the current project (knowledge/import-into-project-spec.md §2.7).
+      IMPORT_FILE_RETENTION_DAYS: ${IMPORT_FILE_RETENTION_DAYS:-5}
+      UPLOAD_INCOMPLETE_HOURS: ${UPLOAD_INCOMPLETE_HOURS:-4}
+      IMPORT_MAX_BYTES: ${IMPORT_MAX_BYTES:-4294967296}
+      IMPORT_DELETE_FILE_ON_SUCCESS: ${IMPORT_DELETE_FILE_ON_SUCCESS:-true}
 
   # Deployed separately from the API so heavy read traffic cannot starve edit traffic, and so
   # it can be scaled by replica count alone. Reads from a replica when one is configured.
@@ -218,6 +223,8 @@ services:
       # freshly imported project keeps the extent it had when the service last looked.
       TILES_URL: http://tiles:3001
       TILES_ADMIN_SECRET: ${TILES_ADMIN_SECRET:-wcad-tiles-dev-secret}
+      # Delete an import's uploaded file once it succeeded or was cancelled (import spec §2.7).
+      IMPORT_DELETE_FILE_ON_SUCCESS: ${IMPORT_DELETE_FILE_ON_SUCCESS:-true}
       WEB_URL: http://localhost:${WEB_PORT:-5173}
       PROJECT_SRID: ${PROJECT_SRID:-32635}
       # Applied to the restricted wcad_app role by `python -m wcad_workers.migrate`.

@@ -73,6 +73,14 @@ def prepare_tiles(project_id: int) -> None:
 
 def run_worker() -> int:
     from .import_job import run_once
+    from .migrate import migrate
+
+    # Bring the schema up to date before taking jobs, so any `docker compose up` applies new
+    # migrations — not only `wcad.ps1 up`. A failed migration stops the worker visibly (exit code
+    # in `docker compose ps`) instead of running jobs against a half-updated schema.
+    if migrate() != 0:
+        log.error("database migration failed; the worker will not start")
+        return 1
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
@@ -96,6 +104,10 @@ def run_worker() -> int:
             continue
 
         idle_logged = False
+        if "kind" in result:
+            # Import-into-project jobs log and notify the tile service themselves.
+            log.info("%s job done for project %s: %s", result["kind"], result["project_id"], result)
+            continue
         log.info(
             "imported %s entities into project %s (%s unsupported, %s failed)",
             f"{result['imported']:,}",

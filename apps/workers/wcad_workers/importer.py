@@ -33,7 +33,7 @@ import json
 import logging
 import math
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator, Optional
 
 import psycopg
@@ -164,6 +164,8 @@ class ImportResult:
     dangling_instances: int = 0
     # Resident set sampled per batch. "Streaming" is a claim; this is the measurement behind it.
     memory: Optional[MemoryProfile] = None
+    # Project layers this import created (the rest went onto existing layers).
+    layers_created: list[str] = field(default_factory=list)
 
     @property
     def reconciles(self) -> bool:
@@ -199,29 +201,59 @@ def _build_row(mapped: MappedEntity, layers: "LayerCache", blocks) -> Row:
 
 
 class LayerCache:
-    """Resolves layer names to ids, creating them on first sight."""
+    """
+    Resolves layer names to ids, creating them on first sight.
 
-    def __init__(self, conn: psycopg.Connection, project_id: int) -> None:
+    `match_existing` (import into an existing project, import spec §2.6): a file layer goes onto
+    the project layer with the same name, compared ignoring case and surrounding spaces, and the
+    file's layer "0" onto the project's default layer. Other layers are created as named.
+    """
+
+    def __init__(self, conn: psycopg.Connection, project_id: int, match_existing: bool = False) -> None:
         self._conn = conn
         self._project_id = project_id
         self._ids: dict[str, int] = {}
+        self._existing: dict[str, int] = {}
+        self.created: list[str] = []
+        if match_existing:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, name FROM layers WHERE project_id = %s ORDER BY id", (project_id,))
+                for layer_id, name in cur.fetchall():
+                    self._existing.setdefault(layer_key(name), int(layer_id))
+            default = self._existing.get("default") or next(iter(self._existing.values()), None)
+            if default is not None:
+                self._existing.setdefault("0", default)
 
     def id_for(self, name: str) -> int:
         known = self._ids.get(name)
         if known is not None:
             return known
+        existing = self._existing.get(layer_key(name))
+        if existing is not None:
+            self._ids[name] = existing
+            return existing
         with self._conn.cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO layers (project_id, name) VALUES (%s, %s)
                 ON CONFLICT (project_id, name) DO UPDATE SET name = EXCLUDED.name
-                RETURNING id
+                RETURNING id, (xmax = 0) AS inserted
                 """,
-                (self._project_id, name),
+                (self._project_id, name.strip() or "0"),
             )
-            layer_id = int(cur.fetchone()[0])
+            layer_id, inserted = cur.fetchone()
+            layer_id = int(layer_id)
+        if inserted:
+            self.created.append(name.strip() or "0")
         self._ids[name] = layer_id
+        if self._existing:
+            self._existing[layer_key(name)] = layer_id
         return layer_id
+
+
+def layer_key(name: str) -> str:
+    """How layer names are compared when merging into a project: case and outer spaces ignored."""
+    return str(name).strip().casefold()
 
 
 def iter_dxf_entities(path: str) -> Iterator[Any]:
@@ -252,6 +284,10 @@ def import_dxf(
     start_index: int = 0,
     on_batch=None,
     entities: Optional[Iterable[Any]] = None,
+    import_id: Optional[int] = None,
+    reprojector=None,
+    with_attributes: bool = True,
+    match_layers: bool = False,
 ) -> ImportResult:
     """
     Imports a DXF into an existing project.
@@ -264,12 +300,12 @@ def import_dxf(
     from .blocks import BlockLibrary
 
     report = MappingReport()
-    layers = LayerCache(conn, project_id)
+    layers = LayerCache(conn, project_id, match_existing=match_layers)
     source = entities if entities is not None else iter_dxf_entities(path)
 
     # Definitions are stored before any entity that references them, so an INSERT never has to be
     # revisited to fill in an id it could not know at the time (principle P5).
-    blocks = BlockLibrary(conn, project_id, srid)
+    blocks = BlockLibrary(conn, project_id, srid, keep_existing_as=f"import {import_id}" if import_id is not None else None)
     block_count = 0
     if entities is None:
         block_count = blocks.load(path)
@@ -288,7 +324,7 @@ def import_dxf(
         if not batch:
             return
         with conn.cursor() as cur:
-            _copy_batch(cur, batch, project_id, srid)
+            _copy_batch(cur, batch, project_id, srid, import_id)
             imported += len(batch)
             if on_batch is not None:
                 on_batch(imported, seen, cur)
@@ -298,11 +334,13 @@ def import_dxf(
         # transaction — a batch that is about to be freed is not a leak.
         memory.record(imported)
 
-    for mapped in map_entities(source, report):
+    for mapped in map_entities(source, report, with_attributes=with_attributes):
         seen = report.total
         if report.mapped <= start_index:
             # Already committed by an earlier attempt.
             continue
+        if reprojector is not None:
+            mapped = reprojector.entity(mapped)
         row = _build_row(mapped, layers, blocks)
         if mapped.kind == "insert":
             if row.block_id is None:
@@ -318,7 +356,7 @@ def import_dxf(
 
     # Runs here rather than in the caller so the invariant "everything stored is valid geometry"
     # holds for every import path, including the tests that call this directly.
-    degraded = enforce_geometry_validity(conn, project_id)
+    degraded = enforce_geometry_validity(conn, project_id, import_id)
     if degraded:
         log.info("stored %s self-intersecting rings as linework", f"{degraded:,}")
 
@@ -335,6 +373,7 @@ def import_dxf(
         instances=instances,
         dangling_instances=dangling,
         memory=memory,
+        layers_created=list(layers.created),
     )
 
 
@@ -343,6 +382,7 @@ def _copy_batch(
     batch: list[Row],
     project_id: int,
     srid: int,
+    import_id: Optional[int] = None,
 ) -> None:
     """
     Writes one batch with binary COPY.
@@ -353,6 +393,7 @@ def _copy_batch(
     columns = (
         "project_id, layer_id, kind, srid, geom, z_values, params, "
         "geom_lod1, geom_lod2, geom_lod3, bbox, bbox_diag, metadata, block_id, transform"
+        + (", import_id" if import_id is not None else "")
     )
     with cur.copy(f"COPY elements ({columns}) FROM STDIN") as copy:
         for row in batch:
@@ -386,6 +427,7 @@ def _copy_batch(
                     json.dumps(mapped.metadata) if mapped.metadata else None,
                     row.block_id,
                     _pg_float_array(row.transform),
+                    *((import_id,) if import_id is not None else ()),
                 )
             )
 
@@ -397,7 +439,7 @@ def _pg_float_array(values: Optional[list[float]]) -> Optional[str]:
     return "{" + ",".join(repr(v) for v in values) + "}"
 
 
-def enforce_geometry_validity(conn: psycopg.Connection, project_id: int) -> int:
+def enforce_geometry_validity(conn: psycopg.Connection, project_id: int, import_id: Optional[int] = None) -> int:
     """
     Stores self-intersecting closed polylines as linework rather than as invalid polygons.
 
@@ -417,6 +459,10 @@ def enforce_geometry_validity(conn: psycopg.Connection, project_id: int) -> int:
     """
     polygon_code = kind_code_for_polygon()
     polyline_code = kind_code_for_polyline()
+    # Into an existing project only this import's rows are checked: rescanning a 10M-object
+    # project after every import would cost more than the import itself.
+    scope = "AND import_id = %s" if import_id is not None else ""
+    args = (project_id, import_id) if import_id is not None else (project_id,)
 
     with conn.cursor() as cur:
         cur.execute(
@@ -432,11 +478,11 @@ def enforce_geometry_validity(conn: psycopg.Connection, project_id: int) -> int:
                                     THEN ST_ExteriorRing(geom_lod3) ELSE geom_lod3 END,
                    metadata = COALESCE(metadata, '{{}}'::jsonb)
                               || '{{"degraded": "closed ring self-intersects; stored as linework"}}'::jsonb
-             WHERE project_id = %s
+             WHERE project_id = %s {scope}
                AND kind = {polygon_code}
                AND NOT ST_IsValid(geom)
             """,
-            (project_id,),
+            args,
         )
         demoted = cur.rowcount
 
@@ -447,12 +493,12 @@ def enforce_geometry_validity(conn: psycopg.Connection, project_id: int) -> int:
                 f"""
                 UPDATE elements
                    SET {column} = ST_ExteriorRing({column})
-                 WHERE project_id = %s
+                 WHERE project_id = %s {scope}
                    AND {column} IS NOT NULL
                    AND GeometryType({column}) = 'POLYGON'
                    AND NOT ST_IsValid({column})
                 """,
-                (project_id,),
+                args,
             )
     conn.commit()
     return demoted

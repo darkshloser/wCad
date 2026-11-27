@@ -122,6 +122,32 @@ Polyline/Polygon shape is in progress (then right-click finishes the shape, §6)
 
 - Left-click anywhere on the map, Esc, or choosing an item closes the menu.
 
+### 4.3 Zoom to data and where a project opens (agreed 2026-11-26)
+
+**Zoom to data:** toolbar button, **Home** key, or typing `ZE`, `Z E` or `ZOOM EXTENTS` in the
+command line.
+- **What is fitted:** the bounding box of **all objects in the project**, as kept by the server. It
+  grows with every import and every saved object, so it works wherever the user is looking.
+  Deleted objects do not shrink it until the next import or undo.
+- **How it fits:** the leftmost and lowest objects go to the bottom-left of the window, the
+  rightmost and highest to the top-right, with a margin of 3 % of the window on each side. The map
+  is never stretched, so the direction that fills the window touches the margins and the other
+  direction is centred.
+- **Single point:** when all objects are at one spot, the view centres on it at about 1:500
+  (0.13 map units per pixel) instead of zooming in endlessly.
+- **Empty project:** the view does not move; the status bar says "The project has no objects yet."
+
+**Opening a project:**
+- **First time in this browser:** as Zoom to data.
+- **Later:** where the user left it, remembered per project in the browser.
+- **Empty project:** the default view.
+
+**After an import the user started:**
+- When it succeeds, the view fits **that import's objects** the same way, and the status bar says
+  "Showing the imported data — Zoom to data (Home) shows the whole project."
+- A colleague's import never moves the view.
+- The Imports panel has a **Zoom to** link for every import with objects.
+
 ## 5. Keyboard
 
 | Key | Context | Result |
@@ -129,6 +155,7 @@ Polyline/Polygon shape is in progress (then right-click finishes the shape, §6)
 | **Delete** | Select mode, at least one object selected | Removes **all selected objects**. |
 | **Esc** | Select mode | Deselects everything (or cancels a rectangle drag in progress). |
 | **Esc** | Drawing tool | Cancels the shape in progress; a second Esc returns to Select. |
+| **Home** | Any tool | Zoom to data (§4.3). |
 
 Keys are ignored while the user is typing in a field (coordinate box, metadata editor), except Esc
 in the coordinate box.

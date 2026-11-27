@@ -86,6 +86,97 @@ Last updated: 2026-11-19 (authentication).
 
 ## Recent session log
 
+- 2026-11-26: After undoing an import, grey non-editable outlines of the removed objects stayed.
+  - Cause 1: after a bulk change the tile service evicted affected detailed tiles one by one, up
+    to a 200,000-tile cap, so most stale tiles survived in Valkey.
+  - Cause 2: zoomed-out tiles were served stale-while-revalidate, and the browser cached that
+    stale tile as immutable under the new `?v=`.
+  - Fix: migration 008 adds `projects.tile_epoch`, bumped on every import, cancel and undo, and
+    part of every tile cache key — a bulk change starts a fresh key space. Tiles still being
+    rebuilt are not marked immutable.
+  - Follow-up (2026-11-27): outlines could still linger. The tile service's 60 s project cache
+    could serve the previous epoch to a client that already had the new `?v=`, and the browser kept
+    that tile. Now a newer `?v=` forces a re-read, and addresses carry `&e=<tile_epoch>`.
+  - Known limitation: during an undo the editable objects disappear batch by batch, but the grey
+    backdrop changes only when the whole undo finishes (one bulk change). For 1M objects that is
+    minutes.
+
+- 2026-11-26: `GET /projects/:id` returned 500 after `docker compose up --force-recreate`: the
+  API was new but migration 007 had not run, because migrations ran only in `wcad.ps1 up`.
+  - Fix for the user: `.\wcad.ps1 migrate`.
+  - Prevention: workers now apply pending migrations on every start, under an advisory lock.
+
+- 2026-11-26: Zoom to data (selection spec §4.3, agreed today).
+  - **The fit:** all of the project's objects with a 3 % margin, never stretched; a single point
+    is shown at about 1:500. Available from the toolbar, the Home key and `ZE` / `ZOOM EXTENTS`.
+  - **Opening a project:** fits the data the first time; later, the view last used is restored
+    per project and browser.
+  - **After your own import:** the view fits that import's objects. A colleague's import never
+    moves the view.
+  - **Imports panel:** a "Zoom to" link per import.
+  - **Server:** migration 007 adds `projects.data_extent`, kept by saves and recomputed after
+    imports and undos.
+  - **Verified:** unit tests 468/468 (including a property test that both corners always land
+    inside the window); API integration 33/33; PGlite worker run (extent after import, and shrunk
+    after undo).
+  - **Needs** `docker compose up -d --build --force-recreate` for migration 007 and the API change.
+
+- 2026-11-26: Upload fixed for the user's Brave, where 8 MB request bodies stalled while small
+  ones passed (`received: []`; an 824 KB part arrived).
+  - **Protocol:** parts are now addressed by byte offset (`PUT …/parts?offset=N`) and may differ
+    in size; `complete` joins them, tolerating overlaps.
+  - **Browser:** XHR with live progress; parts start at 1 MB, grow to 8 MB while fast, and halve
+    down to 256 KB after 60 s without progress; a clear error if even the smallest parts stall.
+  - **Display:** correct speed (5 s window, "measuring…" until known), time left from it,
+    elapsed time, "0 B" for zero (it showed "1 KB" and "804 MB/s").
+  - **Verified:** unit tests 460/460; API integration 32/32 (parts of changing size, overlaps,
+    gaps, limits).
+  - **Found:** the API container does not reload code (`node --watch` misses Windows file
+    changes), so `docker compose restart api` is needed after API changes.
+  - **Not yet confirmed in the user's Brave.**
+
+- 2026-11-25: Register page: the user's Brave closed when typing a name that matched a saved
+  autofill entry ("Dobr…"). The page now avoids triggering it:
+  - name, email and organisation have no browser autofill (an unrecognised `autocomplete` value
+    plus the LastPass, 1Password, Bitwarden and Dashlane opt-out attributes); the form itself
+    says `autocomplete="off"`;
+  - passwords keep `new-password`;
+  - the card no longer uses `backdrop-filter: blur`.
+  - Not reproducible in the built-in Chromium; to be confirmed in the user's Brave.
+
+- 2026-11-24: Uploaded import files are deleted as soon as the import succeeded or was cancelled.
+  - Failed imports keep the file 5 days for a retry; never-completed uploads are deleted after
+    4 hours. The setting is `IMPORT_DELETE_FILE_ON_SUCCESS` (default true).
+  - Migration 006 adds `app_release_import_file`. The file is removed first and then recorded,
+    so a failed delete is retried by the hourly clean-up.
+  - **Verified:** API integration 32/32, worker tests, and the PGlite end-to-end run (file and
+    `file_path` gone after success; undo still works without the file).
+
+- 2026-11-24: Import into the current project (`knowledge/import-into-project-spec.md`, agreed today).
+  - **Database:** migration 005 adds `uploads`, `imports`, `elements.import_id`, definer
+    functions and the one-import-per-project claim rule.
+  - **API:** resumable chunked upload with per-chunk SHA-256; imports list, start, cancel,
+    undo preview and undo; hourly file retention (5 days / 4 hours, configurable); project
+    delete removes its uploads.
+  - **Workers:**
+    - `dxf-analyse`: fast group-code scan with a layer plan;
+    - `dxf-import`: `import_id`, layers merged by name, attributes on/off, PROJ reprojection
+      with the 1 mm curve rule, existing block names kept as "NAME [import N]", cancel between
+      batches;
+    - `import-undo`: batched soft delete, optionally keeping edited objects.
+  - **Tiles:** `/admin/after-change`; cache keys tagged with the grid, so a grown extent never
+    serves tiles from the old grid.
+  - **Web:** Project ▸ Import into this project… (or drop a DXF on the map), the 4-step dialog,
+    the top-bar progress chip, Project ▸ Imports… with report, cancel and undo; the map rebuilds,
+    keeping the view, when the extent or tile version changed.
+  - **Verified in the sandbox:**
+    - unit tests 454/454; worker tests 81;
+    - API integration 31/31 on PGlite PostGIS (6 new import cases);
+    - a full worker run against PGlite: analyse → import 32635→7801 (vertex identical to
+      pyproj, 30 objects with attributes, 2 layers merged, 2 new) → undo keeping 1 edited object.
+    - The COPY path itself is not covered (pglite has no COPY); `test-workers` on Docker covers it.
+  - **Playwright** `import.spec.ts` was written but not run here.
+
 - 2026-11-23: DXF attributes.
   - **Importer:** reads each entity's XDATA under application `WCAD`: group 1000 strings that join
     into one JSON object, stored as the object's attributes. Unreadable attributes are counted and

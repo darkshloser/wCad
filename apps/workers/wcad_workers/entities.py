@@ -499,7 +499,12 @@ def _tessellate_ellipse(
     return points
 
 
-def map_entities(entities: Iterable[Any], report: MappingReport, tolerance: float = DEFAULT_SAGITTA_TOLERANCE):
+def map_entities(
+    entities: Iterable[Any],
+    report: MappingReport,
+    tolerance: float = DEFAULT_SAGITTA_TOLERANCE,
+    with_attributes: bool = True,
+):
     """
     Maps a stream of entities, tallying everything that does not map.
 
@@ -525,7 +530,7 @@ def map_entities(entities: Iterable[Any], report: MappingReport, tolerance: floa
             continue
 
         try:
-            attributes = read_attributes(entity)
+            attributes = read_attributes(entity) if with_attributes else None
         except ValueError:
             attributes = None
             report.attribute_errors += 1

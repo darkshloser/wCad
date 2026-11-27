@@ -13,6 +13,11 @@ import { type TestDb, startTestDb } from '../../../packages/access/test/testDb.t
 import { createApi } from '../src/app.ts';
 import type { ApiResponse } from '../src/http.ts';
 import { type Directory, KeycloakError, type NewKeycloakUser } from '../src/keycloak.ts';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expireImportFiles, uploadFile } from '../src/imports.ts';
 
 let db: TestDb;
 let handle: ReturnType<typeof createApi>;
@@ -52,9 +57,11 @@ async function call(who: string | null, method: string, path: string, body?: unk
 const b = (r: ApiResponse) => r.body as Record<string, any>;
 
 let P = '';
+let STORE = '';
 
 beforeAll(async () => {
   db = await startTestDb();
+  STORE = await mkdtemp(join(tmpdir(), 'wcad-store-'));
   for (const n of ['owner', 'editor', 'viewer', 'outsider']) person(n);
   person('admin', { isAdmin: true });
   person('grouped', { groups: ['Survey team'] });
@@ -67,11 +74,14 @@ beforeAll(async () => {
     },
     directory,
     fallbackExtent: [490_000, 4_640_000, 510_000, 4_660_000],
+    // Small chunks and limit, so the upload rules are exercised with tiny bodies.
+    imports: { objectStore: STORE, maxBytes: 1000, chunkBytes: 16 },
   });
 }, 240_000);
 
 afterAll(async () => {
   await db?.stop();
+  if (STORE) await rm(STORE, { recursive: true, force: true });
 });
 
 describe('authentication', () => {
@@ -191,6 +201,17 @@ describe('working copy and change log (performance-and-sync spec)', () => {
     expect((await call('outsider', 'GET', `/projects/${P}/changes?since=0`)).status).toBe(404);
   });
 
+  it('the project extent for Zoom to data grows with saved objects (selection spec §4.3)', async () => {
+    const before = b(await call('viewer', 'GET', `/projects/${P}`)).dataExtent as number[];
+    expect(before[0]).toBeLessThanOrEqual(500_000);
+    expect(before[2]).toBeGreaterThanOrEqual(500_010);
+    expect((await call('editor', 'POST', `/projects/${P}/commit`, { changes: [point(500_500, 4_650_700)] })).status).toBe(200);
+    const after = b(await call('viewer', 'GET', `/projects/${P}`)).dataExtent as number[];
+    expect(after[2]).toBe(500_500);
+    expect(after[3]).toBe(4_650_700);
+    expect(after[0]).toBe(before[0]);
+  });
+
   it('loads an area, or reports it as too dense instead of a subset (H)', async () => {
     const area = [499_000, 4_649_000, 501_000, 4_651_000];
     const all = b(await call('viewer', 'POST', `/projects/${P}/working-set`, { bbox: area }));
@@ -250,6 +271,130 @@ describe('working copy and change log (performance-and-sync spec)', () => {
       await c.query('ROLLBACK').catch(() => undefined);
       c.release();
     }
+  });
+});
+
+describe('import into the current project (import spec)', () => {
+  const file = new TextEncoder().encode('0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n'); // 36 bytes
+  const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+  /** One part of `body` at byte `offset` (parts are addressed by offset and may differ in size). */
+  const put = (who: string, uid: string, offset: number, body: Uint8Array, hash = sha(body)) =>
+    handle({
+      method: 'PUT',
+      path: `/projects/${P}/uploads/${uid}/parts`,
+      params: {},
+      query: new URLSearchParams({ offset: String(offset) }),
+      headers: { authorization: `Bearer ${who}`, 'x-chunk-sha256': hash },
+      body,
+      ip: '10.1.1.1',
+    });
+  let importId = '';
+
+  it('only editors upload; the size limit and file type are enforced', async () => {
+    expect((await call('viewer', 'POST', `/projects/${P}/uploads`, { name: 'a.dxf', size: 40 })).status).toBe(403);
+    expect((await call('editor', 'POST', `/projects/${P}/uploads`, { name: 'a.dxf', size: 5000 })).status).toBe(413);
+    expect((await call('editor', 'POST', `/projects/${P}/uploads`, { name: 'a.dwg', size: 40 })).status).toBe(400);
+  });
+
+  it('uploads in checked parts of changing size, resumes, and completes into an analysis job', async () => {
+    const start = await call('editor', 'POST', `/projects/${P}/uploads`, { name: '..\\x/survey.dxf', size: file.length });
+    expect(start.status).toBe(201);
+    const { id: uid, maxPartBytes } = b(start);
+    expect(maxPartBytes).toBe(16);
+    // A damaged part is refused; parts outside the file or over the limit too.
+    expect((await put('editor', uid, 0, file.subarray(0, 16), '00')).status).toBe(422);
+    expect((await put('editor', uid, 30, file.subarray(0, 16))).status).toBe(400);
+    expect((await put('editor', uid, 0, file.subarray(0, 17))).status).toBe(413);
+    // A big part, then the rest in smaller ones — and one that overlaps (a part given up on that
+    // still arrived): the file is still joined exactly once.
+    expect((await put('editor', uid, 0, file.subarray(0, 16))).status).toBe(200);
+    expect((await put('editor', uid, 32, file.subarray(32))).status).toBe(200);
+    expect(b(await call('editor', 'GET', `/projects/${P}/uploads/${uid}`)).parts).toEqual([
+      [0, 16],
+      [32, 4],
+    ]);
+    expect((await call('editor', 'POST', `/projects/${P}/uploads/${uid}/complete`, {})).status).toBe(409);
+    expect((await put('editor', uid, 16, file.subarray(16, 24))).status).toBe(200);
+    expect((await put('editor', uid, 12, file.subarray(12, 28))).status).toBe(200);
+    expect((await put('editor', uid, 28, file.subarray(28, 32))).status).toBe(200);
+    const done = await call('editor', 'POST', `/projects/${P}/uploads/${uid}/complete`, {});
+    expect(done.status).toBe(201);
+    importId = b(done).importId;
+    expect(b(done).sha256).toBe(sha(file));
+    expect(await readFile(uploadFile(STORE, P, uid))).toEqual(Buffer.from(file));
+    const imp = b(await call('viewer', 'GET', `/projects/${P}/imports/${importId}`));
+    expect(imp).toMatchObject({ fileName: 'survey.dxf', status: 'analysing', targetCrs: 'EPSG:7801', createdByName: 'editor' });
+    const job = await db.owner.query("SELECT kind, params FROM import_jobs WHERE id = (SELECT analyse_job_id FROM imports WHERE id = $1)", [importId]);
+    expect(job.rows[0]).toMatchObject({ kind: 'dxf-analyse', params: { import_id: Number(importId) } });
+    expect((await call('outsider', 'GET', `/projects/${P}/imports`)).status).toBe(404);
+  });
+
+  it('starts with the chosen CRS, and a queued import can be cancelled', async () => {
+    expect((await call('editor', 'POST', `/projects/${P}/imports/${importId}/start`, { sourceCrs: 'EPSG:32635' })).status).toBe(400); // not analysed yet
+    await db.owner.query("UPDATE imports SET status = 'ready', analysis = '{\"objects\": 0}' WHERE id = $1", [importId]);
+    expect((await call('viewer', 'POST', `/projects/${P}/imports/${importId}/start`, { sourceCrs: 'EPSG:32635' })).status).toBe(403);
+    expect((await call('editor', 'POST', `/projects/${P}/imports/${importId}/start`, { sourceCrs: 'EPSG:32635', attributes: false })).status).toBe(200);
+    const job = await db.owner.query('SELECT kind, params FROM import_jobs WHERE id = (SELECT import_job_id FROM imports WHERE id = $1)', [importId]);
+    expect(job.rows[0]).toMatchObject({ kind: 'dxf-import', params: { source_crs: 'EPSG:32635', target_crs: 'EPSG:7801', attributes: false } });
+    const path = (await db.owner.query('SELECT file_path FROM imports WHERE id = $1', [importId])).rows[0].file_path as string;
+    expect((await stat(path)).isFile()).toBe(true);
+    expect(b(await call('editor', 'POST', `/projects/${P}/imports/${importId}/cancel`, {})).status).toBe('cancelled');
+    // A cancelled import's file is deleted at once (spec §2.7); the record says so.
+    await expect(stat(path)).rejects.toThrow();
+    expect(b(await call('viewer', 'GET', `/projects/${P}/imports/${importId}`)).fileKept).toBe(false);
+  });
+
+  it('a failed import keeps its file; releasing it is refused', async () => {
+    await db.owner.query("UPDATE imports SET status = 'failed', file_path = '/tmp/x.dxf' WHERE id = $1", [importId]);
+    const c = await db.app.connect();
+    try {
+      const ctx = { userId: b(await call('editor', 'GET', '/me')).id, groups: [], isAdmin: false };
+      await c.query(`BEGIN; SELECT set_config('app.user_id', '${ctx.userId}', true)`);
+      await expect(c.query('SELECT app_release_import_file($1)', [importId])).rejects.toThrow(/kept/);
+    } finally {
+      await c.query('ROLLBACK').catch(() => undefined);
+      c.release();
+    }
+    await db.owner.query("UPDATE imports SET status = 'cancelled', file_path = NULL WHERE id = $1", [importId]);
+  });
+
+  it('one import or undo at a time per project', async () => {
+    await db.owner.query(
+      `INSERT INTO import_jobs (project_id, kind, source_uri, status, heartbeat_at) VALUES ($1, 'dxf-import', 'x', 'running', now());
+       INSERT INTO import_jobs (project_id, kind, source_uri) VALUES ($1, 'import-undo', 'x');`.replace(/\$1/g, P),
+    );
+    const claimed = await db.owner.query("SELECT kind FROM claim_import_job('test-worker') WHERE id IS NOT NULL");
+    expect(claimed.rows.map((r: any) => r.kind)).not.toContain('import-undo');
+    await db.owner.query("UPDATE import_jobs SET status = 'dead' WHERE project_id = $1 AND kind IN ('dxf-import', 'import-undo')", [P]);
+  });
+
+  it('undo previews edited objects and is open to editors, without the file', async () => {
+    await db.owner.query("UPDATE imports SET status = 'succeeded', file_path = NULL WHERE id = $1", [importId]);
+    const layer = (await db.owner.query('SELECT id FROM layers WHERE project_id = $1 ORDER BY id LIMIT 1', [P])).rows[0].id;
+    for (const version of [1, 1, 3]) {
+      await db.owner.query(
+        `INSERT INTO elements (project_id, layer_id, kind, srid, geom, bbox, import_id, version)
+         VALUES ($1, $2, 1, 7801, ST_SetSRID(ST_MakePoint(500000, 4650000), 7801), 'BOX(500000 4650000,500000 4650000)'::box2d, $3, $4)`,
+        [P, layer, importId, version],
+      );
+    }
+    expect(b(await call('editor', 'GET', `/projects/${P}/imports/${importId}/undo-preview`))).toEqual({ objects: 3, edited: 1 });
+    expect((await call('viewer', 'POST', `/projects/${P}/imports/${importId}/undo`, { keepEdited: true })).status).toBe(403);
+    expect((await call('editor', 'POST', `/projects/${P}/imports/${importId}/undo`, { keepEdited: true })).status).toBe(200);
+    const job = await db.owner.query('SELECT kind, params FROM import_jobs WHERE id = (SELECT undo_job_id FROM imports WHERE id = $1)', [importId]);
+    expect(job.rows[0]).toMatchObject({ kind: 'import-undo', params: { keep_edited: true } });
+    // Not twice.
+    expect((await call('editor', 'POST', `/projects/${P}/imports/${importId}/undo`, {})).status).toBe(400);
+  });
+
+  it('deletes uploads never completed and files of finished imports after their time', async () => {
+    const start = b(await call('editor', 'POST', `/projects/${P}/uploads`, { name: 'stale.dxf', size: 20 }));
+    expect((await put('editor', start.id, 0, file.subarray(0, 16))).status).toBe(200);
+    await db.owner.query("UPDATE uploads SET created_at = now() - interval '5 hours' WHERE id = $1", [start.id]);
+    const n = await expireImportFiles(db.app, STORE, 5, 4);
+    expect(n).toBeGreaterThanOrEqual(1);
+    await expect(stat(join(STORE, 'uploads', P, start.id))).rejects.toThrow();
+    expect((await db.owner.query('SELECT status FROM uploads WHERE id = $1', [start.id])).rows[0].status).toBe('expired');
   });
 });
 

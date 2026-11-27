@@ -1,7 +1,6 @@
 # Import into the current project — specification and implementation plan
 
-Status: **proposed 2026-11-23, awaiting the product owner's approval.** Becomes the agreed spec
-once approved; until then nothing here is implemented.
+Status: **agreed with the product owner 2026-11-24** (after review of the 2026-11-23 proposal).
 
 Decisions already taken by the product owner:
 
@@ -10,7 +9,11 @@ Decisions already taken by the product owner:
 | Formats in the first version | **DXF only.** Other formats are later, separate steps. |
 | File CRS differs from the project's | **The user picks the file's CRS** (we suggest one) and wCAD **reprojects** into the project's CRS during import. |
 | Layers | **Match by name, create the missing ones.** The dialog shows which layers are merged and which are new. |
-| Undo | **The importer or any Owner** may undo an import **at any time**. Objects someone has edited since are listed, and the user decides whether to keep them. |
+| Undo | **Everyone with edit permission, or any Owner**, may undo an import **at any time**. Objects someone has edited since are listed, and the user decides whether to keep them. Undo does **not** need the uploaded file: imported objects carry their import's id in the database. |
+| Visibility while importing | **Progressive**: objects appear as batches are written. |
+| Upload size limit | **4 GB** (configurable). |
+| Keeping uploaded files | **Deleted at once** when the import succeeded or was cancelled (decision of 2026-11-24, replacing "5 days"). A **failed** import keeps its file **5 days** for a retry; uploads never completed are deleted after **4 hours**. All configurable. |
+| Command line | **None** for importing into a project: an import must know the signed-in user and their rights. (The existing `wcad.ps1 import`, which creates a new project for operators, is unchanged.) |
 
 Related specs: `access-control-spec.md` (rights), `performance-and-sync-spec.md` (change log,
 tiles, working copy), `system-architecture.md` (containers, flows).
@@ -53,19 +56,19 @@ tiles, working copy), `system-architecture.md` (containers, flows).
 - **A history:** each project keeps a list of its imports (Project ▸ Imports): file, size, who, when, counts, status, with **Undo import** next to each.
 
 ### 1.3 Undo import
-- **Who:** the person who ran the import, or any Owner.
+- **Who:** everyone with edit permission in the project (Editors), or any Owner.
 - **When:** at any time.
 - **If some imported objects were edited since** (moved, re-attributed), the dialog says so before removing anything, e.g. "1,204 of these objects have been edited since the import". The user then chooses:
   - **Remove all**;
   - or **Remove only unedited objects, keep the 1,204 edited**.
 - **What it does:** objects are removed the same way as a delete (soft delete with change history), so it is audited and shows up for colleagues like any other change.
 - **After an undo:** the import shows as *Undone* in the history and can't be undone twice. Cancelling a running import undoes whatever part had already been written.
+- **No file needed:** undo works from the import id stored with every imported object, even after the uploaded file has been deleted.
 
 ## 2. Rules
 
 1. **Rights:**
-   - Uploading and importing need *edit* in the project.
-   - Undo needs to be the importer or have *manage* (Owner).
+   - Uploading, importing, cancelling and undoing need *edit* in the project; Owners have it.
    - Enforced in the database (RLS and definer functions), as everywhere else.
 2. **One import at a time per project.** A second one waits in the queue, and the dialog shows "waiting for the current import".
 3. **Size limit:** `IMPORT_MAX_BYTES`, default 4 GB. Above it, the user is asked to split the file.
@@ -75,10 +78,27 @@ tiles, working copy), `system-architecture.md` (containers, flows).
    - Matching is by name, ignoring case and surrounding spaces.
    - The file's layer `0` goes onto the project's default layer.
    - New layers are created with the project's default style.
-7. **Uploaded files:**
-   - Kept for **30 days** after the import (`IMPORT_FILE_RETENTION_DAYS`), so a failed import can be retried and the source can be checked, then deleted.
-   - Uploads never completed are deleted after 24 hours.
-   - The files hold the customer's data and are covered by the same GDPR erasure as the project.
+7. **Uploaded files** (settings of the API and workers, see `.env.example`):
+
+   | Outcome | File |
+   |---|---|
+   | Import succeeded | **Deleted at once**, after the result is saved |
+   | Import cancelled | **Deleted at once** |
+   | Import failed | Kept `IMPORT_FILE_RETENTION_DAYS` (5) for a retry, then deleted |
+   | Checked but never started | Kept `IMPORT_FILE_RETENTION_DAYS` (5) after the check, then deleted |
+   | Upload never completed | Deleted after `UPLOAD_INCOMPLETE_HOURS` (4) |
+   | Project deleted | Deleted with it |
+
+   | Setting | Default | Meaning |
+   |---|---|---|
+   | `IMPORT_DELETE_FILE_ON_SUCCESS` | true | Delete the file as soon as the import succeeded or was cancelled |
+   | `IMPORT_FILE_RETENTION_DAYS` | 5 | Days the file of a failed (or never started) import is kept |
+   | `UPLOAD_INCOMPLETE_HOURS` | 4 | Hours after which an upload that was never completed is deleted |
+   | `IMPORT_MAX_BYTES` | 4 GB | Largest file accepted |
+
+   - **Deleting is two steps:** the file is removed first, then the record is updated. If removing fails, the record keeps the path and the hourly clean-up deletes the file, so no file is ever left behind untracked.
+   - **Undo never needs the file.**
+   - **Data protection:** the files hold the customer's data and are covered by the same GDPR erasure as the project.
 8. **Audit entries:** `import.started`, `import.completed`, `import.failed`, `import.undone`.
 
 ## 3. Coordinate transformation
@@ -132,10 +152,10 @@ tiles, working copy), `system-architecture.md` (containers, flows).
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/uploads` | Start an upload: name, size, sha256 → upload id, chunk size (8 MB) |
-| PUT | `/uploads/:uid/chunks/:n` | One chunk, raw bytes (not JSON; the 10 MB JSON limit stays) |
-| GET | `/uploads/:uid` | Which chunks the server has, so a client can resume |
-| POST | `/uploads/:uid/complete` | Server checks size + sha256, moves the file to the object store, starts the analysis → import id |
+| POST | `/uploads` | Start an upload: name, size → upload id, largest part allowed (8 MB) |
+| PUT | `/uploads/:uid/parts?offset=N` | One part, raw bytes, of any size up to the limit, at byte `N`; its SHA-256 in `x-chunk-sha256`. The server refuses a damaged part. |
+| GET | `/uploads/:uid` | The byte ranges the server has (`parts`), so a client can resume |
+| POST | `/uploads/:uid/complete` | Server checks every chunk is present and the size, joins them into the file (recording the whole file's SHA-256), starts the analysis → import id |
 | GET | `/imports` | Project import history |
 | GET | `/imports/:iid` | Status, progress, analysis result, report |
 | POST | `/imports/:iid/start` | Options (source CRS, attributes) → queued |
@@ -162,13 +182,20 @@ tiles, working copy), `system-architecture.md` (containers, flows).
 - **New modules:**
   - `shell/ImportDialog.tsx` (the four steps);
   - `shell/ImportsPanel.tsx` (history, undo);
-  - `auth/upload.ts` (chunked, resumable upload with SHA-256 computed in a worker; three chunks in flight);
+  - `auth/upload.ts` and `auth/uploadPlan.ts`: resumable, **adaptive** upload (2026-11-26).
+    - Three parts in flight, sent with XMLHttpRequest for live progress.
+    - Parts start at 1 MB and double, up to 8 MB, while each arrives within 2 s.
+    - A part with no progress for 60 s is cancelled and sent again at half the size, down to 256 KB.
+    - Each part's SHA-256 is checked by the server.
+    - Speed is averaged over the last 5 s; the dialog shows "measuring speed…" until it is known.
+    - Why: in a Brave setup on Windows, 8 MB request bodies stalled while small ones passed.
   - `import/importRules.ts` (pure: CRS suggestion ranking, layer match, size checks — unit tested).
 - **Top bar:** a progress chip.
 - **Engine:** "extent changed" handling (rebuild the backdrop with the new grid).
 
 ### 5.5 Command line
-`.\wcad.ps1 import -File … -Project <id> -Crs EPSG:xxxx` imports into an existing project through the same job, for administrators and scripted loads. Without `-Project` it still creates a new project, as today.
+None for importing into a project (decision of 2026-11-24): the import must run for a signed-in
+user whose rights are checked.
 
 ## 6. Implementation steps
 
@@ -184,18 +211,18 @@ Each step ends with its tests passing and `system-architecture.md` / `project-st
 | 6 | Finishing | Bulk change, tile refresh over the extent, extent-change signal, prepared levels, report | Integration: change check reports reload; the client rebuilds the grid on extent change |
 | 7 | Dialog and progress | `ImportDialog`, top-bar chip, report view | Playwright: import `tiny.dxf` into a project end to end; cancel during upload |
 | 8 | History and undo | `ImportsPanel`, undo preview, undo job, cancel = undo | Integration: undo all / keep edited; can't undo twice. Playwright: undo removes the objects |
-| 9 | Command line and docs | `wcad.ps1 import -Project -Crs`, Makefile, README, architecture | — |
+| 9 | Docs | README, architecture, `.env.example` | — |
 | 10 | Measurement | Import `attributes-1m.dxf` into an existing project with editors working; record time, peak memory, tile refresh | Numbers in the session log, never assumed |
 
 Steps 1–4 and 7 give a usable feature (same-CRS import into a project). Steps 5, 6 and 8
 complete it as agreed.
 
-## 7. Still open (small, can be decided during implementation)
+## 7. Settled and still open
 
-1. **Visibility while importing:** progressive (proposed) or all at once at the end. All-at-once
-   writes every row twice and roughly doubles import time.
-2. **Upload size limit:** 4 GB proposed.
-3. **Keeping uploaded files:** 30 days proposed. Shorter means less disk and less personal data
-   held; longer allows re-running an import later.
-4. **Layer plan:** read-only in this version (match by name, as decided). A per-layer "skip this
-   layer" option could be added cheaply in step 7 if wanted.
+Settled on 2026-11-24:
+- visibility while importing is progressive;
+- the upload size limit is 4 GB;
+- uploaded files are kept for 5 days.
+
+Still open: a per-layer "skip this layer" option. Not in this version; the layer plan is
+read-only (match by name).

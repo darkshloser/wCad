@@ -11,9 +11,15 @@ import { createServer, type ServerResponse } from 'node:http';
 import Redis from 'ioredis';
 import { Pool } from 'pg';
 import { PostgresStore, fallbackExtentFromEnv } from '@wcad/store-postgis';
-import type { BBox } from '@wcad/geo-core';
 import { type UserContext, createTokenVerifier, tilePrepPool, userScopedPool } from '@wcad/access';
-import { type TileScheme, isInPyramid, isPrepared, preparedLevels, tileKey } from '@wcad/tiling';
+import {
+  gridTag,
+  gridTileKey,
+  isInPyramid,
+  isPrepared,
+  preparedLevels,
+  stripGridTag,
+} from '@wcad/tiling';
 import { TileCache } from './cache.ts';
 import { ProjectRegistry } from './projects.ts';
 import { TileAccess, TileAccessError } from './access.ts';
@@ -105,14 +111,35 @@ function refreshInBackground(keys: readonly string[]): void {
   })();
 }
 
+/** Cache key of a tile of `project`: grid and tile epoch included (migration 008). */
+type Project = NonNullable<Awaited<ReturnType<typeof registry.get>>>;
+const keyOf = (project: Project, projectId: string, tile: { z: number; x: number; y: number }, layerIds?: readonly string[]) =>
+  gridTileKey(project.scheme, projectId, tile, layerIds, project.info.tileEpoch);
+
 /** Queues every prepared-level tile of a project (after an import, or on demand). */
 async function prepareProject(projectId: string): Promise<number> {
   registry.invalidate(projectId);
   const project = await registry.get(projectId, prepDb);
   if (!project) return 0;
   const levels = preparedLevels(project.scheme, project.info.extent);
-  refreshInBackground(levels.tiles.map((t) => tileKey(projectId, t)));
+  refreshInBackground(levels.tiles.map((t) => keyOf(project, projectId, t)));
   return levels.tiles.length;
+}
+
+/**
+ * After an import, its undo or a cancel (import spec §4). Such a bulk change bumps the project's
+ * tile epoch (migration 008), so re-reading the project gives new cache keys for EVERY tile: none
+ * cached before the change can be served again, however many there were. Evicting tiles one by one
+ * did not scale — a whole-project change touches millions of detailed tiles, eviction stopped at a
+ * cap, and removed objects stayed visible. The zoomed-out levels are then prepared afresh; detailed
+ * tiles are built on request.
+ */
+async function afterChange(projectId: string): Promise<{ gridChanged: boolean; epoch: string; preparing: number }> {
+  const before = await registry.get(projectId, prepDb);
+  const preparing = await prepareProject(projectId); // re-reads the project (new extent, new epoch)
+  const project = await registry.get(projectId, prepDb);
+  if (!project) return { gridChanged: false, epoch: '0', preparing: 0 };
+  return { gridChanged: !before || gridTag(before.scheme) !== gridTag(project.scheme), epoch: project.info.tileEpoch, preparing };
 }
 
 const TILE_ROUTE = /^\/tiles\/([^/]+)\/(\d+)\/(\d+)\/(\d+)\.mvt$/;
@@ -165,6 +192,13 @@ const server = createServer(async (req, res) => {
       return json(res, 202, { status: 'preparing', project: projectId, tiles: queued });
     }
 
+    if (url.pathname === '/admin/after-change') {
+      if (!ADMIN_SECRET || req.headers['x-wcad-admin'] !== ADMIN_SECRET) return json(res, 404, { error: 'Not found' });
+      const projectId = url.searchParams.get('project') ?? '';
+      if (!/^\d{1,18}$/.test(projectId)) return json(res, 400, { error: 'project must be a project id' });
+      return json(res, 200, { project: projectId, ...(await afterChange(projectId)) });
+    }
+
     const match = TILE_ROUTE.exec(url.pathname);
     if (!match) return json(res, 404, { error: 'Not found' });
 
@@ -177,7 +211,16 @@ const server = createServer(async (req, res) => {
     await access.requireGeometry(user, projectId);
 
     return await requestUser.run(user, async () => {
-    const project = await registry.get(projectId, db());
+    // `?v=` is the project's edit counter as the client knows it. A client ahead of the cached
+    // project (it saw an import or undo finish before this process re-read the project) forces a
+    // re-read, so the tile is never cut — and cached "forever" — under the previous tile epoch.
+    const v = url.searchParams.get('v') ?? '';
+    const hasVersion = /^\d{1,18}$/.test(v);
+    let project = await registry.get(projectId, db());
+    if (project && hasVersion && BigInt(v) > BigInt(project.info.editSeq)) {
+      registry.invalidate(projectId);
+      project = await registry.get(projectId, db());
+    }
     if (!project) return json(res, 404, { error: 'Project not found.' });
 
     // A tile outside the pyramid does not exist; asking for one is a client mistake, not a
@@ -193,9 +236,9 @@ const server = createServer(async (req, res) => {
     // Act on anything the write path marked dirty before serving, so an edit is never served
     // stale: detailed tiles are evicted (rebuilt lazily), prepared zoomed-out tiles are rebuilt in
     // the background while the old copy is still served (performance spec L).
-    await drainDirty(projectId, project.info.srid, project.scheme, project.info.extent);
+    await drainDirty(projectId, project);
 
-    const key = tileKey(projectId, tile, layerIds);
+    const key = keyOf(project, projectId, tile, layerIds);
     const before = cache.stats.hotHits + cache.stats.coldHits;
     const body = await cache.get(key);
     const wasHit = cache.stats.hotHits + cache.stats.coldHits > before;
@@ -206,7 +249,10 @@ const server = createServer(async (req, res) => {
     // the address changes whenever the project does, so the browser may keep the tile forever and
     // reopening an unchanged project costs no tile requests. Without one: revalidate every time
     // (ETag, 304), so a reload never shows an edited or deleted object's old shape.
-    const versioned = /^\d{1,18}$/.test(url.searchParams.get('v') ?? '');
+    // Never "forever" while this tile waits for a background rebuild: the bytes are the old ones,
+    // and a browser would keep them under the new address for good.
+    // Nor when the client claims a version this process has not seen committed.
+    const versioned = hasVersion && BigInt(v) <= BigInt(project.info.editSeq) && !backgroundQueue.has(key);
     const etag = `"${createHash('sha1').update(body).digest('base64url')}"`;
     const cacheHeaders = {
       'cache-control': versioned ? 'private, max-age=31536000, immutable' : 'private, no-cache',
@@ -238,25 +284,26 @@ const server = createServer(async (req, res) => {
 const dirtyDrainedAt = new Map<string, number>();
 
 /** Throttled: draining on every tile request would hammer the write table during a pan. */
-async function drainDirty(projectId: string, srid: number, scheme: TileScheme, extent: BBox): Promise<void> {
+async function drainDirty(projectId: string, project: Project): Promise<void> {
+  const { scheme } = project;
   const last = dirtyDrainedAt.get(projectId) ?? 0;
   if (Date.now() - last < 250) return;
   dirtyDrainedAt.set(projectId, Date.now());
 
-  const store = new PostgresStore(db(), scheme, srid);
+  const store = new PostgresStore(db(), scheme, project.info.srid);
   const tiles = await store.takeDirtyTiles(projectId, 2000);
   if (tiles.length === 0) return;
-  const levels = preparedLevels(scheme, extent);
+  const levels = preparedLevels(scheme, project.info.extent);
   const prepared = tiles.filter((t) => isPrepared(levels, t));
   const detailed = tiles.filter((t) => !isPrepared(levels, t));
-  await cache.invalidateMany(detailed.map((t) => tileKey(projectId, t)));
-  refreshInBackground(prepared.map((t) => tileKey(projectId, t)));
+  await cache.invalidateMany(detailed.map((t) => keyOf(project, projectId, t)));
+  refreshInBackground(prepared.map((t) => keyOf(project, projectId, t)));
 }
 
 export function parseKey(
   key: string,
 ): { projectId: string; tile: { z: number; x: number; y: number }; layerIds?: string[] } | null {
-  const [path, query] = key.split('?');
+  const [path, query] = stripGridTag(key).split('?');
   const parts = path!.split('/');
   if (parts.length !== 4) return null;
   const layers = query?.startsWith('l=') ? query.slice(2).split(',') : undefined;

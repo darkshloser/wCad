@@ -82,7 +82,7 @@ users. The other ports are published for development and debugging.
 |---|---|---|
 | `pgdata` | postgis | All PostgreSQL data (both databases). **Back this up.** |
 | `valkeydata` | valkey | Hot tile cache (append-only file); disposable |
-| `objectstore` | api, tiles, workers at `/var/lib/wcad/objects` | Cold tile cache (`tiles/`) and uploaded/imported files |
+| `objectstore` | api, tiles, workers at `/var/lib/wcad/objects` | Cold tile cache (`tiles/`, keys tagged with the tile grid) and uploaded import files (`uploads/<project>/<upload>.dxf`; chunks in `uploads/<project>/<upload>/` while uploading). Upload files are deleted as soon as their import succeeded or was cancelled; failed ones after 5 days; never-completed uploads after 4 hours |
 | `*_node_modules` | web, api, tiles, test, e2e | Installed packages per container. Disposable: delete when a dependency changes and the container can't find it |
 
 ### Databases and roles
@@ -95,16 +95,27 @@ users. The other ports are published for development and debugging.
 
 Schema:
 - `docker/postgis/init.sql` runs once, on an empty data directory.
-- Migrations live in `docker/postgis/migrations/` (`001_block_geometry.sql`, `002_access_control.sql`, `003_repair_drawn_curves.sql`, `004_scale.sql`).
+- Migrations live in `docker/postgis/migrations/` (`001_block_geometry.sql`, `002_access_control.sql`, `003_repair_drawn_curves.sql`, `004_scale.sql`, `005_imports.sql`, `006_release_import_file.sql`, `007_data_extent.sql`, `008_tile_epoch.sql`).
 - Migration 004 (`knowledge/performance-and-sync-spec.md`) adds:
   - `projects.edit_seq` and `projects.changes_floor`;
   - `element_changes`, partitioned by month and maintained daily by the API;
   - `elements.space_key` (map order) with its index;
   - the `tile-prep` service identity.
-- The workers apply them (`python -m wcad_workers.migrate`) and record them in `schema_migrations`.
+- Migration 007 adds `projects.data_extent`: the bounding box of all objects, for Zoom to data
+  (`knowledge/selection-spec.md` §4.3).
+  - It grows on every save (`app_log_changes`) and is recomputed exactly after imports and undos.
+  - It is separate from `projects.extent`, which anchors the tile grid and must not move on every save.
+  - The API returns it as `dataExtent` in `GET /projects/:id`.
+- Migration 005 (`knowledge/import-into-project-spec.md`) adds:
+  - `uploads` and `imports` (RLS: imports readable with *view*, uploads with *edit*);
+  - `elements.import_id`, which is what makes undo possible without the file;
+  - definer functions `app_create_upload`, `app_complete_upload`, `app_start_import`, `app_cancel_import`, `app_undo_preview`, `app_undo_import`, `app_import_rows`, `app_expire_files`;
+  - a claim rule allowing one import or undo at a time per project.
+- The workers apply them and record them in `schema_migrations`: on every worker start (under an advisory lock, so scaled workers don't collide), and on `wcad.ps1 up` / `wcad.ps1 migrate`. A worker whose migration fails exits instead of taking jobs.
 - Main tables:
   - drawing data: `projects`, `layers`, `styles`, `block_definitions`, `elements` (partitioned per project), `element_history`, `dirty_tiles`;
   - import queue: `import_jobs`, `job_events`;
+  - import into a project: `uploads`, `imports`;
   - access control: `users`, `project_members`, `audit_log`.
 
 ## 4. Request flows
@@ -171,14 +182,42 @@ Configured in `apps/web/vite.config.ts` (targets from `API_PROXY_TARGET`, `TILES
    - after edits, by stale-while-revalidate: the old tile is served while a new one is built.
 
    Detailed tiles are evicted after edits and rebuilt on the next request.
+6. **Cache keys:** `<gridTag>-<tile_epoch>:<project>/<z>/<x>/<y>[?l=layers]`.
+   - `gridTag` fingerprints the grid (origin, zoom-0 size), so a grown extent never reuses old tiles.
+   - `projects.tile_epoch` (migration 008) is bumped by `wcad_log_bulk_change` — every import, cancel and undo. A bulk change therefore starts a fresh key space instead of evicting tiles one by one; old entries are never looked up again and age out of Valkey (`flush-tiles` removes them at once).
+   - A tile that is still being rebuilt in the background is not sent as immutable, so the browser never pins a stale tile under a new `?v=`.
+   - Tile addresses also carry `&e=<tile_epoch>` (from `GET /projects/:id`), so tiles the browser keeps are never reused across an epoch.
+   - A request whose `?v=` is newer than the tile service's cached copy of the project (60 s cache) makes it re-read the project first; a `?v=` it has not seen committed is never sent as immutable.
 5. What a tile draws is the stored path in `geom` and the LOD columns. For circles and arcs, the store tessellates that path from `params` at a 0.01-unit tolerance, the same as the importer, whatever coordinates the client sent.
 
-### Import
-1. A job row is added to `import_jobs`; `workers` claims it.
-2. `workers` streams the DXF into `elements` as owner, committing checkpoints in the same transaction as the data.
-3. `workers` logs one bulk change, so open clients reload. It then runs `wcad_optimize_project`, which rewrites the rows in map order and refreshes the statistics.
-4. `workers` calls `tiles`: first `/admin/refresh`, so new project extents are picked up, then `/admin/prepare`, which builds the zoomed-out tiles.
-4. Imported projects have **no members** until an administrator or owner adds them (open item).
+### Import into the current project (`knowledge/import-into-project-spec.md`)
+1. **Upload:** the browser uploads the DXF to `api` in parts addressed by byte offset.
+   - Route: `PUT /api/projects/:id/uploads/:uid/parts?offset=N`, raw `application/octet-stream`, with the part's SHA-256 in `x-chunk-sha256`.
+   - Parts are adaptive: they start at 1 MB, grow to 8 MB while fast, and shrink to 256 KB after a stall (60 s with no progress). Three are in flight at a time.
+   - `api` writes each part to the object store as `part-<offset>-<length>`. `…/complete` joins them, tolerating overlaps from re-sent parts, and records the file's SHA-256.
+2. **Quick scan:** `app_complete_upload` creates the `imports` row and queues a `dxf-analyse` job.
+   - `workers` scans the file's group codes (types, layers, extent, attribute fields) and plans the layers.
+   - The import is then `ready`.
+3. **Start:** the user picks the file's CRS and the attributes option; `app_start_import` queues a `dxf-import` job.
+4. **Import:** `workers` streams the file into `elements`:
+   - with `import_id` set;
+   - layers merged by name;
+   - transformed with PROJ when the CRS differs;
+   - checking `cancel_requested` after every batch.
+5. **Finish:**
+   - one bulk change in the change log;
+   - `tiles` `POST /admin/after-change?project` with the shared secret: it re-reads the project (extent and the new `tile_epoch`) and prepares the zoomed-out levels under the new keys; detailed tiles are built on request;
+   - the report is written to `imports.report`;
+   - the uploaded file is deleted (also after a cancel; a failed import keeps it 5 days for a retry).
+6. **Clients:** they poll `GET /imports` while one runs (the top-bar chip). When it finishes they re-read the project and rebuild the map if the extent or tile version changed. Colleagues get the same through the change check.
+7. **Undo:** `app_undo_import` queues an `import-undo` job, which soft-deletes the import's objects in batches of 50,000 (optionally keeping edited ones, `version > 1`), logs a bulk change and refreshes the tiles.
+
+### Import as a new project (operators)
+1. `.\wcad.ps1 import -File …` adds a `dxf` job; `workers` claims it.
+2. `workers` streams the DXF into a new project's `elements` as owner, committing checkpoints in the same transaction as the data.
+3. `workers` logs one bulk change, then runs `wcad_optimize_project` (map order, statistics).
+4. `workers` calls `tiles`: first `/admin/refresh`, then `/admin/prepare`.
+5. These projects have **no members** until an administrator adds an owner.
 
 ## 5. Configuration
 
@@ -199,7 +238,11 @@ Defaults are in `docker-compose.yml`; overrides go in `.env` (see `.env.example`
 | `AUDIT_RETENTION_DAYS` | api | Audit log retention (default 365) |
 | `CHANGE_RETENTION_DAYS` | api | Change log retention (default 30); older months are dropped |
 | `DATABASE_URL_REPLICA` | api, tiles | Optional read-only replica for read routes and tiles |
-| `TILES_ADMIN_SECRET` | tiles, workers | Protects `/admin/prepare`; unset disables it |
+| `TILES_ADMIN_SECRET` | tiles, workers | Protects `/admin/prepare` and `/admin/after-change`; unset disables them |
+| `IMPORT_DELETE_FILE_ON_SUCCESS` | api, workers | Delete an upload as soon as its import succeeded or was cancelled (default true) |
+| `IMPORT_FILE_RETENTION_DAYS` | api | Days the file of a failed or never-started import is kept (default 5) |
+| `UPLOAD_INCOMPLETE_HOURS` | api | Hours before an upload never completed is deleted (default 4) |
+| `IMPORT_MAX_BYTES` | api | Largest import file (default 4 GB) |
 | `VITE_API_URL`, `VITE_TILE_SERVICE_URL`, `VITE_OIDC_TOKEN_URL` | web (browser) | Same-origin paths `/api`, `/tile-service`, `/idp/…/token` |
 | `VITE_OIDC_AUTHORITY`, `VITE_OIDC_CLIENT_ID` | web (browser) | Keycloak realm URL for sign-in navigation; client `wcad-web` |
 | `API_PROXY_TARGET`, `TILES_PROXY_TARGET`, `IDP_PROXY_TARGET` | web (dev server) | Where the proxy forwards |
@@ -256,6 +299,14 @@ Keycloak realm (`docker/keycloak/realm/wcad-realm.json`):
   - one area-specific tile address per changed area (today any edit changes every tile address once per reopen);
   - splitting a single huge project into several partitions;
   - the PgBouncer and replica containers themselves (the code is ready for both).
+- **One worker container** runs jobs one at a time. A quick scan waits behind a running import, so
+  for busy installations run more: `docker compose up -d --scale workers=2`. Imports into the same
+  project are serialised by the queue in any case.
+- **The API does not reload code changes in development.** `node --watch` does not see file
+  changes made on the Windows host inside the container (Vite does, because it polls). After
+  changing `apps/api` or `packages/*`, run `docker compose restart api` (and `tiles`).
+- Uploads are joined into one file by the API process (streamed). A 4 GB file therefore takes
+  the API a few seconds of disk time on `…/complete`.
 - The `tools/seed` bulk loader does not log a bulk change or optimise map order. Run `.\wcad.ps1 optimize -Project <id>` after seeding.
 
 ## 9. Checklist when changing the topology
