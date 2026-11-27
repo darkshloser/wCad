@@ -17,7 +17,7 @@ describe('grid-tagged cache keys (import spec §4)', () => {
 
   it('a new tile epoch gives new keys on the same grid', () => {
     expect(gridTileKey(a, '7', tile, undefined, '3')).not.toBe(gridTileKey(a, '7', tile, undefined, '4'));
-    expect(gridTileKey(a, '7', tile, undefined, '3')).toMatch(/^[0-9a-f]{12}-3:7\//);
+    expect(gridTileKey(a, '7', tile, undefined, '3')).toMatch(/^[0-9a-f]{12}-3r\d+:7\//);
   });
 
   it('the plain key is recovered for generation', () => {

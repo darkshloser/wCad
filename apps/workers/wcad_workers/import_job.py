@@ -173,6 +173,12 @@ def run_job(conn: psycopg.Connection, queue: JobQueue, job: Job) -> dict:
         return project_import.run_project_import_job(conn, queue, job)
     if job.kind == "import-undo":
         return project_import.run_undo_job(conn, queue, job)
+    if job.kind in ("csv-analyse", "csv-import"):
+        from . import csv_import
+
+        if job.kind == "csv-analyse":
+            return csv_import.run_csv_analyse_job(conn, queue, job)
+        return csv_import.run_csv_import_job(conn, queue, job)
     return run_import_job(conn, queue, job)
 
 

@@ -12,7 +12,7 @@ import type VectorTile from 'ol/VectorTile';
 import type { FeatureLike } from 'ol/Feature';
 import { Fill, Stroke, Style } from 'ol/style';
 import CircleStyle from 'ol/style/Circle';
-import type { TileScheme } from '@wcad/tiling';
+import { TILE_RENDER_VERSION, type TileScheme } from '@wcad/tiling';
 import { createTileGrid } from './tileGrid.ts';
 
 /**
@@ -65,6 +65,8 @@ export function createBackdropLayer(opts: BackdropOptions): VectorTileLayer {
   if (opts.layerIds?.length) query.set('layers', opts.layerIds.join(','));
   if (opts.version !== undefined) query.set('v', opts.version);
   if (opts.epoch !== undefined) query.set('e', opts.epoch);
+  // What the tile contains (TILE_RENDER_VERSION): a new version never reuses a tile the browser kept.
+  query.set('r', String(TILE_RENDER_VERSION));
   const layerQuery = query.size > 0 ? `?${query.toString().replace(/%2C/g, ',')}` : '';
   const format = new MVT();
 

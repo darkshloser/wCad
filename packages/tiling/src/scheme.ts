@@ -204,7 +204,15 @@ export function gridTag(scheme: TileScheme): string {
 }
 
 /**
- * Cache key of a tile on a specific grid and tile epoch: `<gridTag>-<epoch>:<tileKey>`. The epoch
+ * Version of what a tile contains. Raised whenever tile content changes for existing data (2: points
+ * are drawn at every zoom, 2026-11-27), so tiles cached before — on the server and in browsers, which
+ * keep tiles "forever" under their address — are never reused.
+ */
+export const TILE_RENDER_VERSION = 2;
+
+/**
+ * Cache key of a tile on a specific grid, tile epoch and render version:
+ * `<gridTag>-<epoch>r<version>:<tileKey>`. The epoch
  * (projects.tile_epoch) changes with every bulk change — an import or its undo — so every tile
  * cached before it is never looked up again, however many there are.
  */
@@ -215,12 +223,12 @@ export function gridTileKey(
   layerIds?: readonly string[],
   epoch: string | number = 0,
 ): string {
-  return `${gridTag(scheme)}-${epoch}:${tileKey(projectId, tile, layerIds)}`;
+  return `${gridTag(scheme)}-${epoch}r${TILE_RENDER_VERSION}:${tileKey(projectId, tile, layerIds)}`;
 }
 
 /** The plain tile key inside a grid key (or the key itself when it has no grid tag). */
 export function stripGridTag(key: string): string {
-  const m = /^[0-9a-f]{12}(-\d+)?:/.exec(key);
+  const m = /^[0-9a-f]{12}(-\d+)?(r\d+)?:/.exec(key);
   return m ? key.slice(m[0].length) : key;
 }
 

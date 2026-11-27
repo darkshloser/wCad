@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from typing import Any, Optional
 
@@ -51,6 +52,14 @@ def release_file(conn: psycopg.Connection, import_id: int, path: str) -> bool:
         return False
     try:
         os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log.warning("could not delete the upload of import %s (%s); retention will: %s", import_id, path, exc)
+        return False
+    # A CSV check's error report lives next to the upload and goes with it (spec §8.3).
+    try:
+        os.remove(re.sub(r"\.(csv|dxf)$", "", path) + ".errors.csv")
     except FileNotFoundError:
         pass
     except OSError as exc:
@@ -337,7 +346,13 @@ def record_failure(conn: psycopg.Connection, job: Job, error: str, job_status: s
     if job_status != "dead" or "import_id" not in job.params:
         return
     import_id = int(job.params["import_id"])
-    status = {"dxf-analyse": "analysis_failed", "dxf-import": "failed", "import-undo": "succeeded"}.get(job.kind)
+    status = {
+        "dxf-analyse": "analysis_failed",
+        "csv-analyse": "analysis_failed",
+        "dxf-import": "failed",
+        "csv-import": "failed",
+        "import-undo": "succeeded",
+    }.get(job.kind)
     if status is None:
         return
     with conn.cursor() as cur:

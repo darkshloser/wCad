@@ -182,7 +182,15 @@ function Report(props: { imp: ImportInfo }) {
     <div className="import-report">
       {r.error && <p className="modal-error">{r.error}</p>}
       {r.cancelled && <p>Cancelled; {(r.removed ?? 0).toLocaleString('en')} objects already written were removed.</p>}
-      {r.imported !== undefined && (
+      {r.format === 'csv' && r.imported !== undefined && (
+        <p>
+          Imported {r.imported.toLocaleString('en')} points of {(r.records ?? r.imported).toLocaleString('en')} records into layer “{r.layer}”
+          {r.durationSeconds !== undefined ? ` in ${Math.round(r.durationSeconds)} s` : ''}.
+          {r.invalid ? ` ${r.invalid.toLocaleString('en')} invalid rows skipped.` : ''}
+          {r.duplicates ? ` ${r.duplicates.toLocaleString('en')} duplicates (${r.duplicateMode === 'keep-all' ? 'kept' : 'skipped'}).` : ''}
+        </p>
+      )}
+      {r.format !== 'csv' && r.imported !== undefined && (
         <p>
           Imported {r.imported.toLocaleString('en')} of {(r.seen ?? r.imported).toLocaleString('en')} objects
           {r.durationSeconds !== undefined ? ` in ${Math.round(r.durationSeconds)} s` : ''}.

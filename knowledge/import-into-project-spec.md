@@ -6,7 +6,7 @@ Decisions already taken by the product owner:
 
 | Question | Decision |
 |---|---|
-| Formats in the first version | **DXF only.** Other formats are later, separate steps. |
+| Formats in the first version | **DXF only.** Other formats are later, separate steps. **CSV/TXT points added 2026-11-27** (§8). |
 | File CRS differs from the project's | **The user picks the file's CRS** (we suggest one) and wCAD **reprojects** into the project's CRS during import. |
 | Layers | **Match by name, create the missing ones.** The dialog shows which layers are merged and which are new. |
 | Undo | **Everyone with edit permission, or any Owner**, may undo an import **at any time**. Objects someone has edited since are listed, and the user decides whether to keep them. Undo does **not** need the uploaded file: imported objects carry their import's id in the database. |
@@ -226,3 +226,53 @@ Settled on 2026-11-24:
 
 Still open: a per-layer "skip this layer" option. Not in this version; the layer plan is
 read-only (match by name).
+
+---
+
+## 8. CSV / TXT point import (agreed 2026-11-27)
+
+Proposal by the product owner (screenshots of 2026-11-27) with these decisions:
+
+| Question | Decision |
+|---|---|
+| Entry point | **One Import button** for every format. The user first picks the format (DXF, CSV/TXT; later LandXML, GeoPackage, …), then that format's dialog opens. DXF keeps everything it does today. |
+| What a row becomes | **A point only.** Every other column (ID, description, code, …) becomes an **attribute** of the point, named after its column. No text labels. |
+| Duplicates | **Same coordinates** within a tolerance (default **1 mm**, in the project's units, after transformation). The user chooses: **keep all**, **keep the first**, or **skip all** points of a duplicate group. |
+| Invalid rows | Default **skip and report**: valid rows are imported, invalid ones listed with row number and reason, with a downloadable error report. The user may switch to **reject the whole file**. |
+| Value formats | Plain decimals, **decimal comma** (`468250,50`) and, for longitude/latitude, **degrees-minutes-seconds** (`24°44'42.4"E`, `24 44 42.4`, `N42.1352`). Thousands separators are not accepted. |
+
+### 8.1 The wizard
+1. **File and format:**
+   - separator: auto-detected (comma, semicolon, tab, pipe, spaces) or chosen, including a custom character;
+   - text qualifier: `"`, `'` or none;
+   - encoding: auto-detected (byte-order mark, then valid UTF-8, else Windows-1251), or chosen: UTF-8, Windows-1251, Windows-1252, ISO-8859-1, ISO-8859-5, UTF-16;
+   - decimal separator: `.` or `,` (auto-detected);
+   - first row contains headers (auto-detected); skip empty rows (on).
+   - The preview (first 20 rows) updates at once when any option changes. It is read in the browser from the start of the file while the file uploads in the background.
+2. **Columns:** each column gets a role: **X**, **Y**, **Z**, **Point ID**, **Description**, **Attribute** or **Skip**.
+   - Roles are suggested from column names (X/East/Easting/E, Y/North/Northing/N, Z/H/Elevation/Height, Lon/Long/Longitude, Lat/Latitude, ID/PointID/Name/No, Description/Code, and Bulgarian equivalents). The user can always change them.
+   - Names never decide what the numbers mean: **X is not assumed to be longitude, nor Y latitude.** In Bulgarian practice X is often the northing. When the sample falls outside the chosen CRS's area but would fit with X and Y swapped, the wizard says so and offers **Swap X and Y**.
+3. **Coordinates and target:**
+   - **Source CRS:** chosen by the user, from the registry or any EPSG code. A Lon/Lat column pair suggests EPSG:4326, but nothing is assumed from the numbers alone.
+   - **Destination:** always the project's CRS (one CRS per project); the import transforms when they differ. The source CRS is recorded with the import.
+   - **Layer:** an existing layer, or a new one (default: the file name).
+   - Duplicates (mode and tolerance), invalid rows (skip and report / reject the file).
+4. **Validation:** a full pass over the whole file on the server, with the options above, before anything is written:
+   - total, valid, invalid and duplicate records; the points' extent; points outside the source CRS's area of use;
+   - the first 100 invalid rows with reasons, and the **full error report** (CSV: row, reason, original line) to download.
+   - Changing an option and validating again is allowed until the import starts.
+5. **Import:** the valid records are imported as points, in the background, with the same progress chip, history, cancel and **Undo** as DXF. The view then shows the imported points.
+
+### 8.2 What makes a row invalid
+- a row too short to have its X or Y column; X or Y empty or not a number (in the chosen decimal format / DMS);
+- longitude outside ±180 or latitude outside ±90 for a geographic source CRS;
+- a point that cannot be transformed into the project's CRS.
+- An empty Z is allowed (the point has no height); a Z that is present but not a number makes the row invalid.
+
+### 8.3 Technical notes
+- `imports.format` (`dxf` | `csv`) and the CSV options in `imports.options` (migration 009). `.csv`, `.txt` and `.tsv` files are CSV imports.
+- A CSV upload is `ready` without a scan; `POST …/imports/:iid/analyse` with the options queues a `csv-analyse` job (status *analysing*, then *ready* with the validation summary in `analysis`). Start queues `csv-import`, which counts as an import for "one import per project".
+- The worker writes the error report next to the upload (`<upload>.errors.csv`); `GET …/imports/:iid/error-report` downloads it. It is deleted with the upload.
+- The browser preview (`apps/web/src/import/csv.ts`) and the worker (`csv_import.py`) parse with the same rules; both run the shared cases in `apps/workers/tests/data/csv_cases.json`.
+- Not in this version: point symbol choice (points use the layer's point style), building lines from point codes, thousands separators.
+

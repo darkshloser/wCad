@@ -32,6 +32,16 @@ describe('tile query construction', () => {
     expect(params[11]).toBe('PARCELS');
   });
 
+  it('draws points at every zoom: own branch, no size cull, even thinning (2026-11-27)', () => {
+    const { sql } = buildTileQuery(base);
+    const points = sql.slice(sql.indexOf('points AS ('), sql.indexOf('combined AS ('));
+    expect(points).toContain('e.kind = 1');
+    expect(points).toContain('e.bbox_diag < $10');
+    expect(points).toContain('ORDER BY hashint8(e.id)');
+    expect(points).toContain('LIMIT $11');
+    expect(sql).toMatch(/UNION ALL\s+SELECT \* FROM points/);
+  });
+
   it('passes the tile envelope and SRID in the expected order', () => {
     const { params } = buildTileQuery(base);
     expect(params.slice(0, 5)).toEqual([500_000, 4_650_000, 500_100, 4_650_100, 32635]);

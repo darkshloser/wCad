@@ -7,11 +7,12 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import type { PoolClient } from 'pg';
 import type { Permission } from '@wcad/access';
+import { sanitizeCsvOptions } from './csvOptions.ts';
 import { type ApiRequest, type ApiResponse, HttpError, type Router, idParam, obj, ok } from './http.ts';
 
 /**
@@ -47,8 +48,19 @@ const UPLOAD_ID = /^[A-Za-z0-9_-]{16,64}$/;
 export function uploadDir(store: string, projectId: string, uploadId: string): string {
   return join(store, 'uploads', projectId, uploadId);
 }
-export function uploadFile(store: string, projectId: string, uploadId: string): string {
-  return join(store, 'uploads', projectId, `${uploadId}.dxf`);
+/** The joined file: `<upload>.dxf` or `<upload>.csv` by import format (spec §8.3). */
+export function uploadFile(store: string, projectId: string, uploadId: string, format: ImportFormat = 'dxf'): string {
+  return join(store, 'uploads', projectId, `${uploadId}.${format}`);
+}
+/** A CSV check's full error report, written by the worker next to the upload. */
+export function errorReportFile(store: string, projectId: string, uploadId: string): string {
+  return join(store, 'uploads', projectId, `${uploadId}.errors.csv`);
+}
+
+export type ImportFormat = 'dxf' | 'csv';
+/** .csv, .txt and .tsv are point files (import spec §8); the database applies the same rule. */
+export function importFormat(fileName: string): ImportFormat {
+  return /\.(csv|txt|tsv)$/i.test(fileName) ? 'csv' : 'dxf';
 }
 const PART = /^part-(\d{13})-(\d{9})$/;
 const partName = (offset: number, length: number) => `part-${String(offset).padStart(13, '0')}-${String(length).padStart(9, '0')}`;
@@ -85,7 +97,7 @@ export function joinPlan(
   return pos >= fileBytes ? { ok: true, pieces } : { ok: false, gapAt: pos };
 }
 
-/** A safe display name: the base name only, no control characters, must end in .dxf. */
+/** A safe display name: the base name only, no control characters, a supported extension. */
 export function cleanFileName(raw: unknown): string {
   const name = String(raw ?? '')
     .split(/[\\/]/)
@@ -93,7 +105,7 @@ export function cleanFileName(raw: unknown): string {
     .replace(/[\u0000-\u001f\u007f]/g, '')
     .trim();
   if (!name || name.length > 255) throw new HttpError(400, 'bad_request', 'A file name is required.');
-  if (!/\.dxf$/i.test(name)) throw new HttpError(400, 'bad_request', 'Only DXF files can be imported for now.');
+  if (!/\.(dxf|csv|txt|tsv)$/i.test(name)) throw new HttpError(400, 'bad_request', 'DXF, CSV, TXT and TSV files can be imported.');
   return name;
 }
 
@@ -117,6 +129,7 @@ const IMPORT_COLUMNS = (r: Record<string, unknown>) => ({
   undoneByName: r['undone_by_name'] ?? null,
   undoneAt: r['undone_at'] ?? null,
   progress: { stage: r['stage'] ?? null, done: Number(r['done'] ?? 0), total: Number(r['total'] ?? 0) },
+  format: r['format'] === 'csv' ? 'csv' : 'dxf',
 });
 
 export function addImportRoutes(router: Router, authed: Authed, inProject: InProject, settings: ImportSettings): void {
@@ -125,10 +138,15 @@ export function addImportRoutes(router: Router, authed: Authed, inProject: InPro
   async function uploadRow(auth: unknown, projectId: string, uploadId: string) {
     if (!UPLOAD_ID.test(uploadId)) throw new HttpError(404, 'not_found', 'Upload not found.');
     const row = await inProject(auth, projectId, 'edit', async (c) =>
-      (await c.query('SELECT file_bytes, chunk_bytes, status FROM uploads WHERE id = $1 AND project_id = $2', [uploadId, projectId])).rows[0],
+      (await c.query('SELECT file_name, file_bytes, chunk_bytes, status FROM uploads WHERE id = $1 AND project_id = $2', [uploadId, projectId])).rows[0],
     );
     if (!row) throw new HttpError(404, 'not_found', 'Upload not found.');
-    return { fileBytes: Number(row.file_bytes), chunkBytes: Number(row.chunk_bytes), status: String(row.status) };
+    return {
+      fileBytes: Number(row.file_bytes),
+      chunkBytes: Number(row.chunk_bytes),
+      status: String(row.status),
+      format: importFormat(String(row.file_name)),
+    };
   }
 
   async function receivedParts(projectId: string, uploadId: string): Promise<Part[]> {
@@ -209,7 +227,7 @@ export function addImportRoutes(router: Router, authed: Authed, inProject: InPro
 
     // Join the parts into the file, hashing it on the way.
     const dir = uploadDir(store, projectId, uploadId);
-    const target = uploadFile(store, projectId, uploadId);
+    const target = uploadFile(store, projectId, uploadId, u.format);
     const hash = createHash('sha256');
     const out = createWriteStream(`${target}.part`);
     for (const piece of plan.pieces) {
@@ -257,6 +275,52 @@ export function addImportRoutes(router: Router, authed: Authed, inProject: InPro
     });
     if (!row) throw new HttpError(404, 'not_found', 'Import not found.');
     return ok(IMPORT_COLUMNS(row));
+  }));
+
+  // The project's layers, for choosing an import's target layer (spec §8.1 step 3).
+  router.add('GET', '/projects/:id/layers', authed(async (req, auth) => {
+    const projectId = idParam(req.params['id']);
+    const rows = await inProject(
+      auth,
+      projectId,
+      'view',
+      async (c) => (await c.query('SELECT id::text AS id, name FROM layers WHERE project_id = $1 ORDER BY lower(name)', [projectId])).rows,
+      { readOnly: true },
+    );
+    return ok({ layers: rows });
+  }));
+
+  // CSV: check the whole file with the user's options (spec §8.1 step 4); again with other
+  // options until the import starts.
+  router.add('POST', '/projects/:id/imports/:iid/analyse', authed(async (req, auth) => {
+    const projectId = idParam(req.params['id']);
+    const importId = idParam(req.params['iid'], 'import id');
+    const b = obj(req.body);
+    const crs = String(b['sourceCrs'] ?? '');
+    if (!/^EPSG:\d{4,6}$/.test(crs)) throw new HttpError(400, 'bad_request', 'Choose the coordinate system of the file.');
+    const options = sanitizeCsvOptions(b['options']);
+    await inProject(auth, projectId, 'edit', async (c) => {
+      await own(c, projectId, importId);
+      await c.query('SELECT app_analyse_import($1, $2, $3)', [importId, crs, JSON.stringify(options)]);
+    });
+    return ok({ status: 'analysing' });
+  }));
+
+  // The full list of invalid rows of a CSV check, as CSV (row, reason, original line).
+  router.add('GET', '/projects/:id/imports/:iid/error-report', authed(async (req, auth) => {
+    const projectId = idParam(req.params['id']);
+    const importId = idParam(req.params['iid'], 'import id');
+    const uploadId = await inProject(auth, projectId, 'edit', async (c) => {
+      await own(c, projectId, importId);
+      return (await c.query('SELECT upload_id FROM imports WHERE id = $1', [importId])).rows[0]?.upload_id as string | null;
+    });
+    if (!uploadId || !UPLOAD_ID.test(uploadId)) throw new HttpError(404, 'not_found', 'There is no error report for this import.');
+    try {
+      const body = new Uint8Array(await readFile(errorReportFile(store, projectId, uploadId)));
+      return { status: 200, body, contentType: 'text/csv; charset=utf-8' };
+    } catch {
+      throw new HttpError(404, 'not_found', 'There is no error report for this import (it is deleted with the uploaded file).');
+    }
   }));
 
   router.add('POST', '/projects/:id/imports/:iid/start', authed(async (req, auth) => {
@@ -326,6 +390,7 @@ async function releaseFile(
   if (!path.startsWith(folder) || path.includes('..')) return;
   try {
     await rm(path, { force: true });
+    await rm(path.replace(/\.(dxf|csv)$/, '.errors.csv'), { force: true });
   } catch (err) {
     console.warn(`[api] could not delete the upload of import ${importId}; retention will: ${(err as Error).message}`);
     return;
@@ -358,7 +423,9 @@ export async function expireImportFiles(
     const u = String(r['u']);
     if (!UPLOAD_ID.test(u) || !/^\d+$/.test(p)) continue;
     await rm(uploadDir(store, p, u), { recursive: true, force: true });
-    if (!r['incomplete']) await rm(uploadFile(store, p, u), { force: true });
+    if (!r['incomplete']) {
+      for (const f of [uploadFile(store, p, u, 'dxf'), uploadFile(store, p, u, 'csv'), errorReportFile(store, p, u)]) await rm(f, { force: true });
+    }
   }
   return rows.length;
 }

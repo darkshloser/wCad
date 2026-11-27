@@ -140,9 +140,10 @@ export function timeLeft(done: number, total: number, elapsedMs: number): string
   return `${(ms / 3_600_000).toFixed(1)} h left`;
 }
 
-/** Only DXF in this version (spec decision), up to the server's limit. */
-export function fileProblem(file: { name: string; size: number }, maxBytes: number): string | null {
-  if (!/\.dxf$/i.test(file.name)) return 'Only DXF files can be imported for now.';
+/** The file fits the chosen import format (spec §8: DXF, or CSV/TXT/TSV points), up to the server's limit. */
+export function fileProblem(file: { name: string; size: number }, maxBytes: number, format: 'dxf' | 'csv' = 'dxf'): string | null {
+  if (format === 'dxf' && !/\.dxf$/i.test(file.name)) return 'Only DXF files can be imported here. For points, choose Import ▸ CSV / TXT points.';
+  if (format === 'csv' && !/\.(csv|txt|tsv)$/i.test(file.name)) return 'Only CSV, TXT or TSV files can be imported as points.';
   if (file.size <= 0) return 'The file is empty.';
   if (file.size > maxBytes) return `The file is larger than ${formatBytes(maxBytes)}. Split it into smaller files.`;
   return null;

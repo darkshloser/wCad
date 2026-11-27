@@ -21,6 +21,9 @@ import { LOD_COLUMNS, type LodLevel, MVT_EXTENT, minFeatureSize } from '@wcad/ti
  * function call per row is the difference between hitting and missing the 300 ms budget.
  */
 
+/** Kind code of a point (store-contract ELEMENT_KIND_CODE.point); a literal so the planner sees it. */
+const POINT_KIND = 1;
+
 export interface TileQueryOptions {
   readonly projectId: string;
   readonly layerId: string;
@@ -115,10 +118,36 @@ export function buildTileQuery(opts: TileQueryOptions): SqlQuery {
       ORDER BY e.bbox_diag DESC, e.id ASC
       LIMIT $11
     ),
+    -- Points have no size (bbox_diag = 0), so the size cull above would drop every one of them
+    -- at every zoom. They are drawn at a fixed few pixels whatever the zoom, so they get their own
+    -- branch: all of them while the tile holds no more than the cap, otherwise an even sample —
+    -- ordered by a hash of the id, so a dense area thins out uniformly instead of keeping
+    -- whichever points were imported first.
+    points AS (
+      SELECT
+        e.id::text AS id,
+        e.kind AS kind,
+        e.style_id AS style_id,
+        e.${column} AS raw_geom
+      FROM elements e
+      CROSS JOIN bounds b
+      WHERE e.project_id = $8
+        AND e.layer_id = $9
+        AND e.deleted_at IS NULL
+        AND e.block_id IS NULL
+        AND e.kind = ${POINT_KIND}
+        AND e.${column} IS NOT NULL
+        AND e.${column} && b.geom
+        AND e.bbox_diag < $10
+      ORDER BY hashint8(e.id)
+      LIMIT $11
+    ),
     combined AS (
       SELECT * FROM picked
       UNION ALL
       SELECT * FROM instanced
+      UNION ALL
+      SELECT * FROM points
     ),
     shaped AS (
       SELECT

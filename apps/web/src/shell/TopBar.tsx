@@ -52,7 +52,7 @@ export function TopBar(props: {
             </button>
             {props.onImport && (
               <button role="menuitem" onClick={() => (close(), props.onImport!())}>
-                Import into this project…
+                Import…
               </button>
             )}
             <button role="menuitem" onClick={() => (close(), props.onImports())}>
@@ -64,6 +64,12 @@ export function TopBar(props: {
           </>
         )}
       </Dropdown>
+      {props.onImport && (
+        // One Import for every format (import spec §8): DXF, CSV/TXT points, later others.
+        <button className="topbar-import" onClick={props.onImport} title="Import DXF or CSV/TXT points into this project">
+          Import
+        </button>
+      )}
       {props.importChip && (
         <button className="import-chip" onClick={props.onImports} title="Open the project's imports">
           <span className="import-chip-dot" aria-hidden="true" /> {props.importChip}

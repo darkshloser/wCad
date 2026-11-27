@@ -9,7 +9,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { defaultRegistry } from '@wcad/geo-core';
 import { type Api, ApiError, type ImportInfo, type ProjectDetail } from '../auth/api.ts';
 import { type UploadProgress, uploadForImport } from '../auth/upload.ts';
-import { STATUS_LABEL, curveDistortion, fileProblem, formatBytes, formatDuration, suggestCrs } from '../import/importRules.ts';
+import { isCsvFile } from '../import/csv.ts';
+import { STATUS_LABEL, curveDistortion, fileProblem, formatBytes, suggestCrs } from '../import/importRules.ts';
+import { CsvImportWizard } from './CsvImportWizard.tsx';
+import { Progress, uploadDetail } from './importParts.tsx';
 
 /** Largest file offered for upload; the server enforces its own limit (IMPORT_MAX_BYTES). */
 const MAX_BYTES = 4 * 1024 ** 3;
@@ -22,19 +25,61 @@ type Step =
   | { kind: 'options'; info: ImportInfo }
   | { kind: 'starting' };
 
-/**
- * Import into this project (knowledge/import-into-project-spec.md §1.1): upload, quick check,
- * options, start. The import then runs in the background; progress is in the top-bar chip and
- * the Imports panel.
- */
-export function ImportDialog(props: {
+interface ImportDialogProps {
   api: Api;
   project: ProjectDetail;
   initialFile?: File | null;
   onClose: () => void;
   /** The import was started (or the dialog closed during analysis): the shell tracks it. */
   onStarted: (importId: string) => void;
-}) {
+}
+
+type Format = 'dxf' | 'csv';
+
+/** The formats offered by Import (spec §8): the available ones, then the ones still to come. */
+const FORMATS: ReadonlyArray<{ id: Format | null; title: string; detail: string }> = [
+  { id: 'dxf', title: 'DXF drawing', detail: 'Lines, arcs, circles, polylines, points, texts and blocks, with layers and WCAD attributes.' },
+  { id: 'csv', title: 'CSV / TXT points', detail: 'Point lists from surveys and spreadsheets: any separator, column names and encoding; X/Y/Z, Easting/Northing or Lon/Lat.' },
+  { id: null, title: 'LandXML', detail: 'Coming later.' },
+  { id: null, title: 'GeoPackage, Shapefile, GeoJSON, KML', detail: 'Coming later.' },
+];
+
+/**
+ * Import into this project (knowledge/import-into-project-spec.md): one entry point for every
+ * format. The user picks the format (a dropped file picks it by its extension), then that
+ * format's dialog runs: DXF (§1) or the CSV/TXT point wizard (§8).
+ */
+export function ImportDialog(props: ImportDialogProps) {
+  const initial: Format | null = props.initialFile ? (isCsvFile(props.initialFile.name) ? 'csv' : 'dxf') : null;
+  const [format, setFormat] = useState<Format | null>(initial);
+  const back = () => setFormat(null);
+  if (format === 'csv') return <CsvImportWizard {...props} initialFile={initial === 'csv' ? (props.initialFile ?? null) : null} onBack={back} />;
+  if (format === 'dxf') return <DxfImportDialog {...props} initialFile={initial === 'dxf' ? (props.initialFile ?? null) : null} onBack={back} />;
+  return (
+    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && props.onClose()}>
+      <section className="modal import-dialog" role="dialog" aria-modal="true" aria-labelledby="import-title">
+        <header className="modal-header">
+          <h2 id="import-title">Import into “{props.project.name}”</h2>
+          <button onClick={props.onClose} aria-label="Close">
+            ×
+          </button>
+        </header>
+        <p>What do you want to import?</p>
+        <div className="format-cards">
+          {FORMATS.map((f) => (
+            <button key={f.title} className="format-card" disabled={f.id === null} onClick={() => f.id && setFormat(f.id)}>
+              <strong>{f.title}</strong>
+              <span>{f.detail}</span>
+            </button>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+/** DXF: upload, quick check, options, start (spec §1.1). The import then runs in the background. */
+function DxfImportDialog(props: ImportDialogProps & { onBack: () => void }) {
   const { api, project } = props;
   const [step, setStep] = useState<Step>({ kind: 'pick' });
   const [error, setError] = useState<string | null>(null);
@@ -48,7 +93,7 @@ export function ImportDialog(props: {
   }, [step.kind]);
 
   const begin = async (file: File) => {
-    const problem = fileProblem(file, MAX_BYTES);
+    const problem = fileProblem(file, MAX_BYTES, 'dxf');
     if (problem) {
       setError(problem);
       return;
@@ -115,7 +160,7 @@ export function ImportDialog(props: {
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && step.kind === 'pick' && close()}>
       <section className="modal import-dialog" role="dialog" aria-modal="true" aria-labelledby="import-title">
         <header className="modal-header">
-          <h2 id="import-title">Import into “{project.name}”</h2>
+          <h2 id="import-title">Import DXF into “{project.name}”</h2>
           <button onClick={close} aria-label="Close">
             ×
           </button>
@@ -126,7 +171,14 @@ export function ImportDialog(props: {
           </p>
         )}
 
-        {step.kind === 'pick' && <Pick onFile={(f) => void begin(f)} />}
+        {step.kind === 'pick' && (
+          <>
+            <Pick onFile={(f) => void begin(f)} />
+            <div className="import-actions">
+              <button onClick={props.onBack}>← Other format</button>
+            </div>
+          </>
+        )}
 
         {step.kind === 'uploading' && (
           <div className="import-step">
@@ -180,15 +232,6 @@ export function ImportDialog(props: {
   );
 }
 
-/** "41 MB of 1.09 GB · 20.9 MB/s · 52 s left · 2 s elapsed" — speed and time only once measured. */
-function uploadDetail(p: UploadProgress | null, total: number, started: number): string {
-  const elapsed = formatDuration((performance.now() - started) / 1000);
-  if (!p) return `Starting… · ${elapsed} elapsed`;
-  const speed = p.bytesPerSecond === null ? 'measuring speed…' : `${formatBytes(p.bytesPerSecond)}/s`;
-  const left = p.secondsLeft === null ? '' : ` · ${formatDuration(p.secondsLeft)} left`;
-  return `${formatBytes(p.sentBytes)} of ${formatBytes(total)} · ${speed}${left} · ${elapsed} elapsed`;
-}
-
 function Pick(props: { onFile: (f: File) => void }) {
   const [over, setOver] = useState(false);
   return (
@@ -218,18 +261,6 @@ function Pick(props: { onFile: (f: File) => void }) {
         />
       </label>
       <p className="muted-note">DXF up to 4 GB. Objects keep their attributes (extended data “WCAD”).</p>
-    </div>
-  );
-}
-
-function Progress(props: { done: number; total: number; detail: string }) {
-  const pct = props.total > 0 ? Math.min(100, (props.done / props.total) * 100) : null;
-  return (
-    <div className="import-progress">
-      <div className={`import-bar ${pct === null ? 'indeterminate' : ''}`} role="progressbar" aria-valuenow={pct ?? undefined} aria-valuemin={0} aria-valuemax={100}>
-        <span style={{ width: pct === null ? '30%' : `${pct}%` }} />
-      </div>
-      <div className="muted-note">{props.detail}</div>
     </div>
   );
 }

@@ -61,6 +61,9 @@ describe('import state rules', () => {
     expect(fileProblem({ name: 'a.DXF', size: 10 }, 100)).toBeNull();
     expect(fileProblem({ name: 'a.dwg', size: 10 }, 100)).toMatch(/Only DXF/);
     expect(fileProblem({ name: 'a.dxf', size: 101 }, 100)).toMatch(/larger/);
+    expect(fileProblem({ name: 'points.TXT', size: 10 }, 100, 'csv')).toBeNull();
+    expect(fileProblem({ name: 'points.csv', size: 10 }, 100)).toMatch(/Only DXF/);
+    expect(fileProblem({ name: 'a.dxf', size: 10 }, 100, 'csv')).toMatch(/CSV, TXT or TSV/);
   });
 
   it('progress and time left', () => {

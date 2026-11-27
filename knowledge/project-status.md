@@ -38,8 +38,8 @@ Last updated: 2026-11-19 (authentication).
   imported (instanced) data. If low-zoom tiles are slow, consider a partial index on instanced rows
   `(project_id, layer_id, bbox_diag DESC) WHERE block_id IS NOT NULL` — only after measuring.
 - Chaos tests: kill the worker at 20/50/80 % and compare with an uninterrupted import.
-- Remaining steps: chunked/resumable upload with checksum, tile warming, LandXML, GDAL/OGR formats,
-  CSV/TXT point import, CRS assignment UI.
+- Remaining formats: LandXML, GDAL/OGR (GeoPackage, Shapefile, GeoJSON, KML). Done since: resumable
+  upload with checksum, tile preparation, CRS choice on import, CSV/TXT points (2026-11-27).
 
 ## Web client (apps/web) — current behaviour
 
@@ -76,6 +76,9 @@ Last updated: 2026-11-19 (authentication).
 - Projects created before authentication (seed/import) have no members; a `wcad-admin` user must
   add an Owner. `import`/`seed` do not assign an owner yet.
 - Only drawn (working-set) objects are selectable; imported backdrop objects need Phase 4.
+- Block references (DXF INSERT) are drawn with their block's shape only in the grey backdrop
+  tiles; in the working copy they are just an insertion point. So they look grey and cannot be
+  selected (a 1M-object test file has ~350k of them). Drawing and editing them is Phase 4.
 - The browser e2e specs (`apps/web/e2e/tools.spec.ts`) have not been run as a suite yet (the
   snapping flows were verified by hand in the built-in browser against the running stack):
   `docker compose --profile tools run --rm e2e pnpm --filter @wcad/web exec playwright test tools.spec.ts`
@@ -85,6 +88,30 @@ Last updated: 2026-11-19 (authentication).
   `git rm -r -q --cached .pnpm-store`.
 
 ## Recent session log
+
+- 2026-11-27: Imported points disappeared when zoomed out ("tiles only", e.g. after Zoom to data).
+  - Cause: the tile query drops features smaller than 4 px by their diagonal; a point's diagonal is
+    0, so points were never in any tile — DXF points too. They showed only in the editable copy.
+  - Fix: points have their own branch in the tile query (no size cull, fixed 2 px dot, evenly
+    thinned above the per-layer cap of 20,000 per tile). `TILE_RENDER_VERSION` 2 in tile keys and
+    addresses, so tiles cached without points are not reused.
+  - Not changed: DXF TEXT is still not drawn in tiles (Phase 4/5 styling).
+
+- 2026-11-27: CSV / TXT point import (import spec §8, agreed today).
+  - **One Import button** (top bar, and Project ▸ Import…) with a format chooser: DXF (unchanged),
+    CSV/TXT points; LandXML and GIS formats shown as coming later.
+  - **Wizard:** file and format (separator, qualifier, encoding, decimal mark, header, empty rows —
+    detected, live preview), column roles (X/Y/Z, Point ID, Description, Attribute, Skip; Swap X↔Y
+    with a hint when the sample fits the CRS only swapped), source CRS (registry or any EPSG code),
+    target layer, duplicates (same position within a tolerance: keep all / keep first / skip all),
+    invalid rows (skip and report / reject the file), then a full server check with a downloadable
+    error report before the import.
+  - Migration 009 (`imports.format`, `app_analyse_import`, CSV start, `csv-import` in the one-import
+    rule); jobs `csv-analyse` and `csv-import` (`apps/workers/wcad_workers/csv_import.py`).
+  - Verified: worker unit tests (58), web tests (53 new), API integration (2 new), and both jobs end
+    to end against PostGIS (PGlite): counts, reasons, error report, PROJ-exact transform, Cyrillic
+    attributes, Z, new layer, files deleted. The wizard itself has a Playwright spec
+    (`e2e/import.spec.ts`) not yet run against the stack.
 
 - 2026-11-26: After undoing an import, grey non-editable outlines of the removed objects stayed.
   - Cause 1: after a bulk change the tile service evicted affected detailed tiles one by one, up

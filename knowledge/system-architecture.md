@@ -82,7 +82,7 @@ users. The other ports are published for development and debugging.
 |---|---|---|
 | `pgdata` | postgis | All PostgreSQL data (both databases). **Back this up.** |
 | `valkeydata` | valkey | Hot tile cache (append-only file); disposable |
-| `objectstore` | api, tiles, workers at `/var/lib/wcad/objects` | Cold tile cache (`tiles/`, keys tagged with the tile grid) and uploaded import files (`uploads/<project>/<upload>.dxf`; chunks in `uploads/<project>/<upload>/` while uploading). Upload files are deleted as soon as their import succeeded or was cancelled; failed ones after 5 days; never-completed uploads after 4 hours |
+| `objectstore` | api, tiles, workers at `/var/lib/wcad/objects` | Cold tile cache (`tiles/`, keys tagged with the tile grid) and uploaded import files (`uploads/<project>/<upload>.dxf` or `.csv`, plus `<upload>.errors.csv` for a CSV check; chunks in `uploads/<project>/<upload>/` while uploading). Upload files are deleted as soon as their import succeeded or was cancelled; failed ones after 5 days; never-completed uploads after 4 hours |
 | `*_node_modules` | web, api, tiles, test, e2e | Installed packages per container. Disposable: delete when a dependency changes and the container can't find it |
 
 ### Databases and roles
@@ -95,7 +95,7 @@ users. The other ports are published for development and debugging.
 
 Schema:
 - `docker/postgis/init.sql` runs once, on an empty data directory.
-- Migrations live in `docker/postgis/migrations/` (`001_block_geometry.sql`, `002_access_control.sql`, `003_repair_drawn_curves.sql`, `004_scale.sql`, `005_imports.sql`, `006_release_import_file.sql`, `007_data_extent.sql`, `008_tile_epoch.sql`).
+- Migrations live in `docker/postgis/migrations/` (`001_block_geometry.sql`, `002_access_control.sql`, `003_repair_drawn_curves.sql`, `004_scale.sql`, `005_imports.sql`, `006_release_import_file.sql`, `007_data_extent.sql`, `008_tile_epoch.sql`, `009_csv_import.sql`).
 - Migration 004 (`knowledge/performance-and-sync-spec.md`) adds:
   - `projects.edit_seq` and `projects.changes_floor`;
   - `element_changes`, partitioned by month and maintained daily by the API;
@@ -182,7 +182,9 @@ Configured in `apps/web/vite.config.ts` (targets from `API_PROXY_TARGET`, `TILES
    - after edits, by stale-while-revalidate: the old tile is served while a new one is built.
 
    Detailed tiles are evicted after edits and rebuilt on the next request.
-6. **Cache keys:** `<gridTag>-<tile_epoch>:<project>/<z>/<x>/<y>[?l=layers]`.
+6. **Cache keys:** `<gridTag>-<tile_epoch>r<TILE_RENDER_VERSION>:<project>/<z>/<x>/<y>[?l=layers]`.
+   - `TILE_RENDER_VERSION` (`packages/tiling`) is raised whenever tile content changes for existing data; addresses also carry it as `&r=`, so neither the server cache nor browsers reuse older tiles.
+   - Points: their own branch of the tile query, without the small-feature cull (a point has no size), drawn at a fixed 2 px radius at every zoom; above the per-layer cap a tile keeps an even sample (ordered by `hashint8(id)`).
    - `gridTag` fingerprints the grid (origin, zoom-0 size), so a grown extent never reuses old tiles.
    - `projects.tile_epoch` (migration 008) is bumped by `wcad_log_bulk_change` — every import, cancel and undo. A bulk change therefore starts a fresh key space instead of evicting tiles one by one; old entries are never looked up again and age out of Valkey (`flush-tiles` removes them at once).
    - A tile that is still being rebuilt in the background is not sent as immutable, so the browser never pins a stale tile under a new `?v=`.
@@ -210,7 +212,12 @@ Configured in `apps/web/vite.config.ts` (targets from `API_PROXY_TARGET`, `TILES
    - the report is written to `imports.report`;
    - the uploaded file is deleted (also after a cancel; a failed import keeps it 5 days for a retry).
 6. **Clients:** they poll `GET /imports` while one runs (the top-bar chip). When it finishes they re-read the project and rebuild the map if the extent or tile version changed. Colleagues get the same through the change check.
-7. **Undo:** `app_undo_import` queues an `import-undo` job, which soft-deletes the import's objects in batches of 50,000 (optionally keeping edited ones, `version > 1`), logs a bulk change and refreshes the tiles.
+7. **CSV / TXT points (spec §8):** one **Import** button opens a format chooser; DXF follows steps 1–6.
+   - A `.csv`/`.txt`/`.tsv` upload (`imports.format = 'csv'`) is `ready` without a scan. The browser reads the first 512 KB itself for detection and the live preview, while the file uploads.
+   - `POST /api/projects/:id/imports/:iid/analyse {sourceCrs, options}` (options checked by `apps/api/src/csvOptions.ts`) → `app_analyse_import` queues `csv-analyse`; `workers` checks every row and writes `analysis` plus the error report, served by `GET …/imports/:iid/error-report`.
+   - Start queues `csv-import` (one import per project, like `dxf-import`): points with `import_id`, attributes from the other columns, then step 5.
+   - `GET /api/projects/:id/layers` lists the project's layers for the target layer.
+8. **Undo:** `app_undo_import` queues an `import-undo` job, which soft-deletes the import's objects in batches of 50,000 (optionally keeping edited ones, `version > 1`), logs a bulk change and refreshes the tiles.
 
 ### Import as a new project (operators)
 1. `.\wcad.ps1 import -File …` adds a `dxf` job; `workers` claims it.

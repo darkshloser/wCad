@@ -95,7 +95,36 @@ export interface ImportAnalysis {
   readonly scanSeconds: number;
 }
 
+/** Result of a CSV check (import spec §8.1 step 4), in `ImportInfo.analysis` of a CSV import. */
+export interface CsvAnalysis {
+  readonly format: 'csv';
+  readonly objects: number;
+  readonly records: number;
+  readonly valid: number;
+  readonly invalid: number;
+  readonly duplicates: number;
+  readonly duplicateGroups: number;
+  readonly willImport: number;
+  readonly skippedEmpty: number;
+  readonly errors: ReadonlyArray<{ row: number; reason: string; line: string }>;
+  readonly errorsTruncated: boolean;
+  readonly extent: BBox | null;
+  readonly sourceExtent: BBox | null;
+  readonly outsideArea: boolean;
+  readonly sourceCrs: string;
+  readonly targetCrs: string;
+  readonly layer: string;
+  readonly layerIsNew?: boolean;
+}
+
 export interface ImportReport {
+  readonly format?: 'dxf' | 'csv';
+  /** CSV: records in the file, invalid rows skipped, duplicates and how they were handled. */
+  readonly records?: number;
+  readonly invalid?: number;
+  readonly duplicates?: number;
+  readonly duplicateMode?: 'keep-all' | 'keep-first' | 'skip-all';
+  readonly layer?: string;
   readonly imported?: number;
   readonly seen?: number;
   readonly unsupported?: Readonly<Record<string, number>>;
@@ -136,6 +165,7 @@ export interface ImportInfo {
   readonly undoneByName: string | null;
   readonly undoneAt: string | null;
   readonly progress: { readonly stage: string | null; readonly done: number; readonly total: number };
+  readonly format: 'dxf' | 'csv';
 }
 
 export interface Me {
@@ -181,6 +211,19 @@ export class Api {
   importInfo = (projectId: string, importId: string) => this.get<ImportInfo>(`/projects/${projectId}/imports/${importId}`);
   startImport = (projectId: string, importId: string, sourceCrs: string, attributes: boolean) =>
     this.post<{ status: string }>(`/projects/${projectId}/imports/${importId}/start`, { sourceCrs, attributes });
+  /** CSV: check the whole file with these options (spec §8.1 step 4). */
+  analyseImport = (projectId: string, importId: string, sourceCrs: string, options: unknown) =>
+    this.post<{ status: string }>(`/projects/${projectId}/imports/${importId}/analyse`, { sourceCrs, options });
+  layers = async (projectId: string) => (await this.get<{ layers: Array<{ id: string; name: string }> }>(`/projects/${projectId}/layers`)).layers;
+  /** The full error report of a CSV check, as a file to save. */
+  errorReport = async (projectId: string, importId: string): Promise<Blob> => {
+    const token = await this.#token();
+    const res = await fetch(this.url(`/projects/${projectId}/imports/${importId}/error-report`), {
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) throw new ApiError(res.status, 'error_report', res.status === 404 ? 'The error report is no longer available.' : `Download failed (${res.status}).`);
+    return res.blob();
+  };
   cancelImport = (projectId: string, importId: string) => this.post<{ status: string }>(`/projects/${projectId}/imports/${importId}/cancel`, {});
   undoPreview = (projectId: string, importId: string) =>
     this.get<{ objects: number; edited: number }>(`/projects/${projectId}/imports/${importId}/undo-preview`);

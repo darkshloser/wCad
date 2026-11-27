@@ -396,6 +396,52 @@ describe('import into the current project (import spec)', () => {
     await expect(stat(join(STORE, 'uploads', P, start.id))).rejects.toThrow();
     expect((await db.owner.query('SELECT status FROM uploads WHERE id = $1', [start.id])).rows[0].status).toBe('expired');
   });
+
+  it('CSV points: ready at once, checked with options, then started with them (spec §8)', async () => {
+    const csv = new TextEncoder().encode('ID;X;Y\n1;1,5;2\n'); // 15 bytes = one part
+    const start = b(await call('editor', 'POST', `/projects/${P}/uploads`, { name: 'points.TXT', size: csv.length }));
+    expect((await put('editor', start.id, 0, csv)).status).toBe(200);
+    const done = await call('editor', 'POST', `/projects/${P}/uploads/${start.id}/complete`, {});
+    expect(done.status).toBe(201);
+    const id = b(done).importId as string;
+    expect(await readFile(uploadFile(STORE, P, start.id, 'csv'))).toEqual(Buffer.from(csv));
+    // No scan without options: ready, and nothing queued yet.
+    expect(b(await call('viewer', 'GET', `/projects/${P}/imports/${id}`))).toMatchObject({ status: 'ready', format: 'csv', analysis: null });
+    expect((await call('editor', 'POST', `/projects/${P}/imports/${id}/start`, { sourceCrs: 'EPSG:7801' })).status).toBe(400);
+
+    const options = { encoding: 'utf-8', delimiter: ';', decimal: ',', columns: ['id', 'x', 'y'], names: ['ID', 'X', 'Y'], layer: 'Survey points', duplicates: 'keep-first' };
+    expect((await call('editor', 'POST', `/projects/${P}/imports/${id}/analyse`, { sourceCrs: 'EPSG:7801', options: { ...options, columns: ['id', 'x', 'x'] } })).status).toBe(400);
+    expect((await call('editor', 'POST', `/projects/${P}/imports/${id}/analyse`, { sourceCrs: 'EPSG:7801', options: { ...options, delimiter: ',', decimal: ',', qualifier: '' } })).status).toBe(400);
+    expect((await call('viewer', 'POST', `/projects/${P}/imports/${id}/analyse`, { sourceCrs: 'EPSG:7801', options })).status).toBe(403);
+    expect((await call('editor', 'POST', `/projects/${P}/imports/${id}/analyse`, { sourceCrs: 'EPSG:7801', options })).status).toBe(200);
+    const job = await db.owner.query('SELECT kind, params FROM import_jobs WHERE id = (SELECT analyse_job_id FROM imports WHERE id = $1)', [id]);
+    expect(job.rows[0]).toMatchObject({
+      kind: 'csv-analyse',
+      params: { source_crs: 'EPSG:7801', target_crs: 'EPSG:7801', options: { delimiter: ';', decimal: ',', layer: 'Survey points', header: true, invalidRows: 'skip', tolerance: 0.001 } },
+    });
+    // The worker's result (see test_csv_import.py), then the import uses what was checked.
+    await db.owner.query(`UPDATE imports SET status = 'ready', analysis = '{"format": "csv", "objects": 1, "valid": 1, "invalid": 1}' WHERE id = $1`, [id]);
+    expect((await call('editor', 'POST', `/projects/${P}/imports/${id}/start`, { sourceCrs: 'EPSG:32635' })).status).toBe(400); // checked with 7801
+    expect((await call('editor', 'POST', `/projects/${P}/imports/${id}/start`, { sourceCrs: 'EPSG:7801' })).status).toBe(200);
+    const imp = await db.owner.query('SELECT kind, params FROM import_jobs WHERE id = (SELECT import_job_id FROM imports WHERE id = $1)', [id]);
+    expect(imp.rows[0]).toMatchObject({ kind: 'csv-import', params: { options: { layer: 'Survey points', duplicates: 'keep-first' } } });
+    expect((await call('editor', 'GET', `/projects/${P}/imports/${id}/error-report`)).status).toBe(404);
+    expect(b(await call('viewer', 'GET', `/projects/${P}/layers`)).layers.length).toBeGreaterThan(0);
+    await db.owner.query("UPDATE import_jobs SET status = 'dead' WHERE project_id = $1 AND kind = 'csv-import'", [P]);
+  });
+
+  it('CSV: "reject the whole file" refuses to start when rows are invalid', async () => {
+    const csv = new TextEncoder().encode('X,Y\n1,2\nbad,3\n'); // 14 bytes
+    const start = b(await call('editor', 'POST', `/projects/${P}/uploads`, { name: 'p.csv', size: csv.length }));
+    await put('editor', start.id, 0, csv);
+    const id = b(await call('editor', 'POST', `/projects/${P}/uploads/${start.id}/complete`, {})).importId as string;
+    const options = { encoding: 'utf-8', delimiter: ',', columns: ['x', 'y'], names: ['X', 'Y'], layer: 'P', invalidRows: 'reject' };
+    expect((await call('editor', 'POST', `/projects/${P}/imports/${id}/analyse`, { sourceCrs: 'EPSG:7801', options })).status).toBe(200);
+    await db.owner.query(`UPDATE imports SET status = 'ready', analysis = '{"format": "csv", "valid": 1, "invalid": 1}' WHERE id = $1`, [id]);
+    const r = await call('editor', 'POST', `/projects/${P}/imports/${id}/start`, { sourceCrs: 'EPSG:7801' });
+    expect(r.status).toBe(400);
+    expect(b(r).message ?? b(r).error).toMatch(/invalid rows/);
+  });
 });
 
 describe('registration', () => {
