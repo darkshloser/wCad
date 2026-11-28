@@ -6,7 +6,8 @@
 // is prohibited. See the LICENSE file at the root of this repository.
 
 import { useEffect, useState } from 'react';
-import type { ElementRecord } from '@wcad/store-contract';
+import { type ElementRecord, TEXT_HALIGN, TEXT_MAX_CHARS, TEXT_VALIGN, textParams } from '@wcad/store-contract';
+import { parseTextInput } from '../map/textRules.ts';
 
 /**
  * Element properties plus the free-form JSON metadata editor.
@@ -19,6 +20,8 @@ export function PropertiesPanel(props: {
   axisLabels: readonly [string, string, string];
   onClose: () => void;
   onSaveMetadata: (id: string, metadata: Record<string, unknown>) => Promise<void>;
+  /** Saves a text's content and parameters (text spec §5); resolves with a problem or null. */
+  onSaveText?: (id: string, content: string, params: Record<string, number>) => Promise<string | null>;
   /** False for a Geometry viewer: attributes are neither fetched nor shown. */
   attributesVisible?: boolean;
   /** False for read-only roles. */
@@ -75,7 +78,9 @@ export function PropertiesPanel(props: {
         <dd>{element.coords.length}</dd>
       </dl>
 
-      {element.params && (
+      {element.kind === 'text' && <TextSection element={element} editable={editable} onSave={props.onSaveText} />}
+
+      {element.params && element.kind !== 'text' && (
         <>
           <h3>Parametric definition</h3>
           <table className="params">
@@ -117,5 +122,85 @@ export function PropertiesPanel(props: {
         <p className="muted-note">Your role (Geometry viewer) does not include access to attributes.</p>
       )}
     </aside>
+  );
+}
+
+const HALIGN_LABEL = { left: 'Left', center: 'Centre', right: 'Right' } as const;
+const VALIGN_LABEL = { baseline: 'Baseline', bottom: 'Bottom', middle: 'Middle', top: 'Top' } as const;
+
+/** Content, height, rotation and alignment of a text (text spec §5). */
+function TextSection(props: {
+  element: ElementRecord;
+  editable: boolean;
+  onSave: ((id: string, content: string, params: Record<string, number>) => Promise<string | null>) | undefined;
+}) {
+  const p = textParams(props.element.params);
+  const [content, setContent] = useState(props.element.text ?? '');
+  const [height, setHeight] = useState(String(p.height));
+  const [rotation, setRotation] = useState(String(p.rotation));
+  const [halign, setHalign] = useState(p.halign);
+  const [valign, setValign] = useState(p.valign);
+  const [problem, setProblem] = useState<string | null>(null);
+  useEffect(() => {
+    const q = textParams(props.element.params);
+    setContent(props.element.text ?? '');
+    setHeight(String(q.height));
+    setRotation(String(q.rotation));
+    setHalign(q.halign);
+    setValign(q.valign);
+    setProblem(null);
+  }, [props.element.id, props.element.version]);
+
+  const save = async () => {
+    const parsed = parseTextInput(content, height, rotation);
+    if (!parsed.ok) {
+      setProblem(parsed.problem);
+      return;
+    }
+    if (!props.onSave) return;
+    const err = await props.onSave(props.element.id, parsed.content, {
+      height: parsed.height,
+      rotation: parsed.rotation,
+      widthFactor: p.widthFactor,
+      halign,
+      valign,
+    });
+    setProblem(err);
+  };
+  const ro = !props.editable || !props.onSave;
+  return (
+    <>
+      <h3>Text</h3>
+      <div className="text-edit">
+        <span>Content</span>
+        <input aria-label="Text content" value={content} maxLength={Math.max(TEXT_MAX_CHARS, content.length)} readOnly={ro} onChange={(e) => setContent(e.target.value)} />
+        <span>Height</span>
+        <input aria-label="Text height" inputMode="decimal" value={height} readOnly={ro} onChange={(e) => setHeight(e.target.value)} />
+        <span>Rotation °</span>
+        <input aria-label="Text rotation" inputMode="decimal" value={rotation} readOnly={ro} onChange={(e) => setRotation(e.target.value)} />
+        <span>Horizontal</span>
+        <select aria-label="Horizontal alignment" value={halign} disabled={ro} onChange={(e) => setHalign(Number(e.target.value))}>
+          {TEXT_HALIGN.map((a, i) => (
+            <option key={a} value={i}>
+              {HALIGN_LABEL[a]}
+            </option>
+          ))}
+        </select>
+        <span>Vertical</span>
+        <select aria-label="Vertical alignment" value={valign} disabled={ro} onChange={(e) => setValign(Number(e.target.value))}>
+          {TEXT_VALIGN.map((a, i) => (
+            <option key={a} value={i}>
+              {VALIGN_LABEL[a]}
+            </option>
+          ))}
+        </select>
+      </div>
+      {problem && <p className="error">{problem}</p>}
+      {!ro && (
+        <button className="primary" onClick={() => void save()}>
+          Save text
+        </button>
+      )}
+    </>
   );
 }

@@ -24,6 +24,7 @@ const TOOLS: Array<{ id: ToolName; label: string; hint: string; icon?: ReactNode
   { id: 'polygon', label: 'Polygon', hint: 'Click at least 3 vertices; click the first vertex, double-click or Enter closes.' },
   { id: 'circle', label: 'Circle', hint: 'Click the centre, then a point on the circle.' },
   { id: 'arc3', label: 'Arc (3 pt)', hint: 'Click start, a point on the arc, then end. A preview follows the cursor.' },
+  { id: 'text', label: 'Text', hint: 'Click where the text starts, type it (up to 100 characters), Enter saves. Also the TEXT command.' },
 ];
 
 /** Open-hand icon, inline so the toolbar needs no icon font or extra request. */

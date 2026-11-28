@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Final, Iterable, Optional
@@ -126,6 +127,10 @@ class MappedEntity:
     params: Optional[dict[str, float]] = None
     z_values: Optional[list[float]] = None
     metadata: Optional[dict[str, Any]] = None
+    # Content of a text (knowledge/text-spec.md): drawing content, stored in its own column.
+    text: Optional[str] = None
+    # MTEXT whose formatting codes were dropped (counted in the import report).
+    formatting_dropped: bool = False
 
     @property
     def code(self) -> int:
@@ -147,6 +152,8 @@ class MappingReport:
     # geometry is still imported; the attributes are not).
     with_attributes: int = 0
     attribute_errors: int = 0
+    # MTEXT that kept its words and line breaks but lost formatting (text spec §1).
+    text_formatting_dropped: int = 0
     unsupported: Counter = field(default_factory=Counter)
     failed: Counter = field(default_factory=Counter)
     errors: list[dict[str, Any]] = field(default_factory=list)
@@ -190,6 +197,7 @@ class MappingReport:
             "failed_total": self.failed_total,
             "with_attributes": self.with_attributes,
             "attribute_errors": self.attribute_errors,
+            "text_formatting_dropped": self.text_formatting_dropped,
             "errors": self.errors,
         }
 
@@ -372,19 +380,11 @@ def map_entity(entity: Any, tolerance: float = DEFAULT_SAGITTA_TOLERANCE) -> Map
             },
         )
 
-    if dxf_type in ("TEXT", "MTEXT"):
-        anchor = getattr(entity.dxf, "insert", None) or getattr(entity.dxf, "location", None)
-        p = _xy(anchor)
-        raw = getattr(entity.dxf, "text", None)
-        if raw is None:
-            raw = getattr(entity, "text", "")
-        return MappedEntity(
-            "text",
-            layer,
-            [p],
-            z_values=[_z(anchor)],
-            metadata={"text": str(raw), "height": float(getattr(entity.dxf, "height", 0.0) or 0.0)},
-        )
+    if dxf_type == "TEXT":
+        return _map_text(entity, layer)
+
+    if dxf_type == "MTEXT":
+        return _map_mtext(entity, layer)
 
     if dxf_type == "INSERT":
         p = _xy(entity.dxf.insert)
@@ -539,6 +539,8 @@ def map_entities(
             # The importer's own keys (text, block placement) win over a same-named attribute.
             mapped.metadata = {**attributes, **(mapped.metadata or {})}
 
+        if mapped.formatting_dropped:
+            report.text_formatting_dropped += 1
         report.record_mapped()
         yield mapped
 
@@ -568,3 +570,79 @@ def read_attributes(entity: Any) -> Optional[dict[str, Any]]:
     if not isinstance(value, dict):
         raise ValueError("WCAD attributes must be a JSON object")
     return value
+
+
+# ------------------------------------------------------------------------------------ text
+
+# DXF TEXT horizontal justification: 0 left, 1 center, 2 right, 3 aligned, 4 middle, 5 fit.
+# Aligned and fit stretch the text between two points; shown left-aligned at the first point.
+_TEXT_HALIGN = {0: 0, 1: 1, 2: 2, 3: 0, 4: 1, 5: 0}
+
+
+def _map_text(entity: Any, layer: str) -> MappedEntity:
+    """TEXT (text spec §3): content, height, rotation, width factor and alignment."""
+    dxf = entity.dxf
+    raw_h = int(getattr(dxf, "halign", 0) or 0)
+    raw_v = int(getattr(dxf, "valign", 0) or 0)
+    halign = _TEXT_HALIGN.get(raw_h, 0)
+    valign = 2 if raw_h == 4 else raw_v if 0 <= raw_v <= 3 else 0
+    # Any justification other than left/baseline places the text by its alignment point.
+    uses_align = (raw_h, raw_v) != (0, 0) and raw_h not in (3, 5)
+    anchor_raw = getattr(dxf, "align_point", None) if uses_align else None
+    if anchor_raw is None:
+        anchor_raw = getattr(dxf, "insert", None)
+    content = str(getattr(dxf, "text", "") or "")
+    height = float(getattr(dxf, "height", 0.0) or 0.0)
+    return MappedEntity(
+        "text",
+        layer,
+        [_xy(anchor_raw)],
+        params={
+            "height": height if height > 0 else 1.0,
+            "rotation": float(getattr(dxf, "rotation", 0.0) or 0.0),
+            "widthFactor": float(getattr(dxf, "width", 1.0) or 1.0),
+            "halign": float(halign),
+            "valign": float(valign),
+        },
+        z_values=[_z(anchor_raw)],
+        text=content,
+    )
+
+
+def _map_mtext(entity: Any, layer: str) -> MappedEntity:
+    """MTEXT (text spec §1, §3): words and line breaks kept, formatting codes dropped."""
+    dxf = entity.dxf
+    raw = str(getattr(entity, "text", None) or getattr(dxf, "text", "") or "")
+    try:
+        plain = entity.plain_text(split=False)
+    except Exception:  # noqa: BLE001 - fall back to the raw content rather than losing the text
+        plain = raw
+    plain = str(plain).replace("\r\n", "\n")
+    # Formatting = anything beyond plain words and paragraph breaks (\P).
+    formatting = bool(re.search(r"\\[^P]|[{}]", raw))
+    attachment = int(getattr(dxf, "attachment_point", 1) or 1)
+    attachment = attachment if 1 <= attachment <= 9 else 1
+    halign = (attachment - 1) % 3
+    valign = 3 if attachment <= 3 else 2 if attachment <= 6 else 1
+    rotation = float(getattr(dxf, "rotation", 0.0) or 0.0)
+    direction = getattr(dxf, "text_direction", None)
+    if direction is not None and dxf.hasattr("text_direction"):
+        rotation = math.degrees(math.atan2(float(direction[1]), float(direction[0])))
+    height = float(getattr(dxf, "char_height", 0.0) or 0.0)
+    anchor = getattr(dxf, "insert", None)
+    return MappedEntity(
+        "text",
+        layer,
+        [_xy(anchor)],
+        params={
+            "height": height if height > 0 else 1.0,
+            "rotation": rotation,
+            "widthFactor": 1.0,
+            "halign": float(halign),
+            "valign": float(valign),
+        },
+        z_values=[_z(anchor)],
+        text=plain,
+        formatting_dropped=formatting,
+    )
+

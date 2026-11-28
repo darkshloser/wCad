@@ -8,6 +8,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { createServer, type ServerResponse } from 'node:http';
+import { promisify } from 'node:util';
+import { gunzip as gunzipCb, gzip as gzipCb } from 'node:zlib';
 import Redis from 'ioredis';
 import { Pool } from 'pg';
 import { PostgresStore, fallbackExtentFromEnv } from '@wcad/store-postgis';
@@ -82,8 +84,21 @@ async function renderKey(key: string, scoped: ReturnType<typeof db>): Promise<Ui
   return store.renderTile(parsed.projectId, parsed.tile, parsed.layerIds ? { layerIds: parsed.layerIds } : {});
 }
 
+/**
+ * Tiles are stored compressed (performance spec X): built and compressed once, then sent as they
+ * are to every browser. An empty tile stays empty.
+ */
+async function renderStored(key: string, scoped: ReturnType<typeof db>): Promise<Uint8Array> {
+  const raw = await renderKey(key, scoped);
+  return raw.length === 0 ? raw : new Uint8Array(await gzip(raw, { level: 6 }));
+}
+
+const gzip = promisify(gzipCb) as (data: Uint8Array, opts?: { level?: number }) => Promise<Buffer>;
+const gunzip = promisify(gunzipCb) as (data: Uint8Array) => Promise<Buffer>;
+const isGzip = (b: Uint8Array) => b.length > 2 && b[0] === 0x1f && b[1] === 0x8b;
+
 const cache = new TileCache(new ValkeyTier(valkey), new FilesystemTier(TILE_CACHE_PATH), {
-  generate: (key) => renderKey(key, db()),
+  generate: (key) => renderStored(key, db()),
 });
 
 /**
@@ -101,7 +116,7 @@ function refreshInBackground(keys: readonly string[]): void {
       const key = backgroundQueue.values().next().value as string;
       backgroundQueue.delete(key);
       try {
-        await cache.refresh(key, (k) => renderKey(k, prepDb));
+        await cache.refresh(key, (k) => renderStored(k, prepDb));
       } catch (err) {
         console.warn(`[tiles] background rebuild of ${key} failed: ${(err as Error).message}`);
         await cache.invalidate(key); // fall back to rebuilding on the next request
@@ -236,12 +251,21 @@ const server = createServer(async (req, res) => {
     // Act on anything the write path marked dirty before serving, so an edit is never served
     // stale: detailed tiles are evicted (rebuilt lazily), prepared zoomed-out tiles are rebuilt in
     // the background while the old copy is still served (performance spec L).
+    const t0 = performance.now();
     await drainDirty(projectId, project);
+    const t1 = performance.now();
 
     const key = keyOf(project, projectId, tile, layerIds);
     const before = cache.stats.hotHits + cache.stats.coldHits;
-    const body = await cache.get(key);
+    const stored = await cache.get(key);
     const wasHit = cache.stats.hotHits + cache.stats.coldHits > before;
+    const t2 = performance.now();
+    // Stored compressed (spec X); unpacked only for a client that does not accept gzip. Entries
+    // cached before compression are sent as they are.
+    const acceptsGzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''));
+    const gz = isGzip(stored);
+    const body = gz && !acceptsGzip ? new Uint8Array(await gunzip(stored)) : stored;
+    const encoded = gz && acceptsGzip;
     const elapsed = performance.now() - started;
 
     // Private: a tile is only for users with access to the project. Never cache in shared proxies.
@@ -253,11 +277,15 @@ const server = createServer(async (req, res) => {
     // and a browser would keep them under the new address for good.
     // Nor when the client claims a version this process has not seen committed.
     const versioned = hasVersion && BigInt(v) <= BigInt(project.info.editSeq) && !backgroundQueue.has(key);
-    const etag = `"${createHash('sha1').update(body).digest('base64url')}"`;
+    const etag = `"${createHash('sha1').update(stored).digest('base64url')}${encoded ? '-gz' : ''}"`;
+    // Server-Timing (spec Q): checking edits, cache lookup or build (database), the rest.
     const cacheHeaders = {
       'cache-control': versioned ? 'private, max-age=31536000, immutable' : 'private, no-cache',
       etag,
-      'server-timing': `total;dur=${elapsed.toFixed(1)}, cache;desc=${wasHit ? 'hit' : 'miss'}`,
+      vary: 'origin, accept-encoding',
+      'server-timing':
+        `dirty;dur=${(t1 - t0).toFixed(1)}, cache;desc=${wasHit ? 'hit' : 'miss'};dur=${(t2 - t1).toFixed(1)}, ` +
+        `total;dur=${elapsed.toFixed(1)}`,
     };
     if (req.headers['if-none-match'] === etag) {
       res.writeHead(304, cacheHeaders);
@@ -266,6 +294,7 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, {
       'content-type': 'application/vnd.mapbox-vector-tile',
       'content-length': String(body.length),
+      ...(encoded ? { 'content-encoding': 'gzip' } : {}),
       ...cacheHeaders,
       // Read by the benchmark harness so cache behaviour is measurable from outside.
       'x-tile-ms': elapsed.toFixed(2),

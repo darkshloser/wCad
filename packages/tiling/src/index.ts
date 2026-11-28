@@ -11,3 +11,4 @@ export * from './ranking.ts';
 export * from './quantize.ts';
 export * from './invalidation.ts';
 export * from './prepare.ts';
+export * from './cells.ts';

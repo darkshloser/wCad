@@ -12,7 +12,12 @@ import type VectorTile from 'ol/VectorTile';
 import type { FeatureLike } from 'ol/Feature';
 import { Fill, Stroke, Style } from 'ol/style';
 import CircleStyle from 'ol/style/Circle';
+import CanvasVectorTileLayerRenderer from 'ol/renderer/canvas/VectorTileLayer';
+import type { FrameState } from 'ol/Map';
+import type { TileCoord as OlTileCoord } from 'ol/tilecoord';
 import { TILE_RENDER_VERSION, type TileScheme } from '@wcad/tiling';
+import { fromBrowserCache } from '../auth/elementFetch.ts';
+import { type ZoomState, mayRequestTiles } from './loadRules.ts';
 import { createTileGrid } from './tileGrid.ts';
 
 /**
@@ -46,6 +51,13 @@ export interface BackdropOptions {
   readonly epoch?: string;
   onTileLoad?(ms: number): void;
   onTileError?(error: TileError): void;
+  /** Counts requests (performance spec Q): started, answered by the browser's cache, not needed. */
+  onTileRequest?(outcome: 'started' | 'cached' | 'skipped'): void;
+  /**
+   * True when the editable copy already draws everything in tile z/x/y (spec T): the tile is not
+   * requested. Change it, then call `refreshTileMask` with a new key.
+   */
+  drawnByCells?(z: number, x: number, y: number): boolean;
   /** Access token for the Authorization header; tiles are private (access-control spec §4). */
   getToken?(): Promise<string | null>;
 }
@@ -60,7 +72,10 @@ export interface TileError {
 
 export { createTileGrid };
 
-export function createBackdropLayer(opts: BackdropOptions): VectorTileLayer {
+/** The backdrop layer, with a way to re-apply `drawnByCells` after the editable cells changed. */
+export type BackdropLayer = VectorTileLayer & { refreshTileMask(key: string): void };
+
+export function createBackdropLayer(opts: BackdropOptions): BackdropLayer {
   const query = new URLSearchParams();
   if (opts.layerIds?.length) query.set('layers', opts.layerIds.join(','));
   if (opts.version !== undefined) query.set('v', opts.version);
@@ -70,11 +85,27 @@ export function createBackdropLayer(opts: BackdropOptions): VectorTileLayer {
   const layerQuery = query.size > 0 ? `?${query.toString().replace(/%2C/g, ',')}` : '';
   const format = new MVT();
 
+  const base = `${opts.tileServiceUrl}/tiles/${opts.projectId}`;
+  // Tiles the editable copy draws completely are not requested at all (spec T); each is counted
+  // once per mask.
+  let skippedInMask = new Set<string>();
+  const tileUrl = (coord: OlTileCoord): string | undefined => {
+    const [z, x, y] = coord as [number, number, number];
+    if (opts.drawnByCells?.(z, x, y)) {
+      const k = `${z}/${x}/${y}`;
+      if (!skippedInMask.has(k)) {
+        skippedInMask.add(k);
+        opts.onTileRequest?.('skipped');
+      }
+      return undefined;
+    }
+    return `${base}/${z}/${x}/${y}.mvt${layerQuery}`;
+  };
   const source = new VectorTileSource({
     format,
     projection: opts.scheme.crs,
     tileGrid: createTileGrid(opts.scheme),
-    url: `${opts.tileServiceUrl}/tiles/${opts.projectId}/{z}/{x}/{y}.mvt${layerQuery}`,
+    tileUrlFunction: tileUrl,
     // The backdrop is a cache-friendly read path; letting OpenLayers retry aggressively just
     // multiplies load during a pan.
     cacheSize: 512,
@@ -95,6 +126,7 @@ export function createBackdropLayer(opts: BackdropOptions): VectorTileLayer {
             return;
           }
           const data = await res.arrayBuffer();
+          if (fromBrowserCache(res.url || url)) opts.onTileRequest?.('cached');
           vt.setFeatures(format.readFeatures(data, { extent, featureProjection: projection }) as FeatureLike[]);
         } catch (err) {
           opts.onTileError?.({ url, status: 0, message: (err as Error).message || 'request failed' });
@@ -104,6 +136,7 @@ export function createBackdropLayer(opts: BackdropOptions): VectorTileLayer {
     },
   });
 
+  source.on('tileloadstart', () => opts.onTileRequest?.('started'));
   if (opts.onTileLoad) {
     const started = new WeakMap<object, number>();
     source.on('tileloadstart', (e) => started.set(e.tile, performance.now()));
@@ -113,14 +146,71 @@ export function createBackdropLayer(opts: BackdropOptions): VectorTileLayer {
     });
   }
 
-  return new VectorTileLayer({
+  const layer = new ZoomGatedTileLayer({
     source,
     renderMode: 'hybrid',
     declutter: false,
     style: backdropStyle,
     // Drawn beneath the working set so edited geometry is always visually on top.
     zIndex: 0,
-  });
+  }) as unknown as BackdropLayer;
+  let maskKey = '';
+  layer.refreshTileMask = (key: string) => {
+    if (key === maskKey) return;
+    maskKey = key;
+    skippedInMask = new Set();
+    // A new key makes OpenLayers rebuild its rendered tiles from the source tiles it already has
+    // (kept by address), so tiles that are needed again come back without a request.
+    source.setTileUrlFunction(tileUrl, `mask:${key}`);
+  };
+  return layer;
+}
+
+/**
+ * During a zoom, tiles of the in-between levels are not requested (spec R): the renderer still
+ * draws what it has (scaled), but only the level the zoom ends on enters the load queue. While
+ * pinching, nothing is requested until the fingers lift. Pans are unaffected.
+ */
+class ZoomGatedTileLayer extends VectorTileLayer {
+  override createRenderer(): CanvasVectorTileLayerRenderer {
+    // Same options as OpenLayers' own layer passes (its private render-tile cache size).
+    return new ZoomGatedRenderer(this, { cacheSize: (this as unknown as { cacheSize_?: number }).cacheSize_ ?? 512 });
+  }
+}
+
+const ANIMATING = 0;
+const INTERACTING = 1;
+
+class ZoomGatedRenderer extends CanvasVectorTileLayerRenderer {
+  #gestureStart: number | undefined;
+
+  override enqueueTiles(frameState: FrameState, extent: number[], initialZ: number, tilesByZ: never, preload: number): void {
+    const vs = frameState.viewState as FrameState['viewState'] & { nextResolution?: number };
+    const hints = frameState.viewHints;
+    if (hints[INTERACTING]) this.#gestureStart ??= vs.resolution;
+    else this.#gestureStart = undefined;
+    const grid = this.getLayer().getSource()?.getTileGrid();
+    const state: ZoomState = {
+      animating: (hints[ANIMATING] ?? 0) > 0,
+      interacting: (hints[INTERACTING] ?? 0) > 0,
+      resolution: vs.resolution,
+      nextResolution: vs.nextResolution,
+      gestureStartResolution: this.#gestureStart,
+    };
+    if (!grid || mayRequestTiles(state, initialZ, (r) => grid.getZForResolution(r, 1))) {
+      super.enqueueTiles(frameState, extent, initialZ, tilesByZ, preload);
+      return;
+    }
+    // Let the renderer find what it already has, without queueing new loads.
+    const queue = frameState.tileQueue;
+    const enqueue = queue.enqueue;
+    queue.enqueue = () => false;
+    try {
+      super.enqueueTiles(frameState, extent, initialZ, tilesByZ, preload);
+    } finally {
+      queue.enqueue = enqueue;
+    }
+  }
 }
 
 /** The tile service answers errors as JSON { error, detail }; fall back to the raw text. */

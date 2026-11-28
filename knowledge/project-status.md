@@ -89,6 +89,40 @@ Last updated: 2026-11-19 (authentication).
 
 ## Recent session log
 
+- 2026-11-28: Text support, first step (`knowledge/text-spec.md`, agreed today; at most 100
+  characters per saved text; never in tiles).
+  - Migration 010: `elements.text`; texts imported earlier are moved out of the attributes.
+  - Import: TEXT (alignment point, height, rotation, width factor, alignment) and MTEXT (plain
+    text with line breaks; report counts texts that lost formatting); transformation turns and
+    scales texts with the grid.
+  - Drawing: own canvas layer, size in drawing units, hidden under 4 px; click on the text's box
+    selects it. Text tool (toolbar and `TEXT` command) with an input box; Properties has a Text
+    section (content, height, rotation, alignment).
+  - Verified: worker tests (173, incl. 11 new), unit tests (557), API integration (38, incl. text
+    rules, Geometry-viewer access, migration). Playwright `e2e/text.spec.ts` not run yet; the drawn
+    result was not seen in a browser yet (the preview could not be captured).
+  - Test harness note: in the sandbox the API integration suites run on PGlite through a pg shim;
+    one access test (connection reset between users) cannot run on that single-session shim.
+
+- 2026-11-27: Faster client, less server load (performance spec §5, steps 0–8, agreed today).
+  - **Measuring:** `Server-Timing` phases in tiles. The fps readout's tooltip shows the slowest
+    frames and the requests (started, cancelled, from a local cache, not needed).
+  - **Loading:** the editable copy loads 0.5 s after the view settles; stale loads are cancelled;
+    during a zoom only the final level's tiles are queued.
+  - **Cells:** `GET /api/projects/:id/cells/z/x/y?v&e`, cached gzip in Valkey and in the browser,
+    simplified geometry when zoomed out, exact before select/snap. Tiles inside loaded cells are
+    not requested (except where block references are). Cells kept in IndexedDB between sessions
+    and deleted on sign-out.
+  - **Tiles:** dense points merged to one per 2 px; gzip for tiles, cells and JSON over 2 KB.
+  - **WebGL** for the editable copy, View menu switch, automatic fallback: in my test environment
+    WebGL drew nothing (even a minimal OpenLayers example), and the fallback switched to canvas as
+    designed. WebGL drawing itself is not yet seen working; check on the stack, then on an Android
+    tablet (touch devices default to canvas until then).
+  - Verified: unit tests (543), API integration (36, incl. cells: cache hit, LOD, epoch, version,
+    rights), tile service, tile query on PostGIS (points merged: 5,000 → 625 at 200 m/px), the
+    engine in a browser page (cells load, too-many fallback, renderer switch). New Playwright spec
+    `e2e/cells.spec.ts` not run yet. No speed numbers measured yet — to be reported from the stack.
+
 - 2026-11-27: Imported points disappeared when zoomed out ("tiles only", e.g. after Zoom to data).
   - Cause: the tile query drops features smaller than 4 px by their diagonal; a point's diagonal is
     0, so points were never in any tile — DXF points too. They showed only in the editable copy.

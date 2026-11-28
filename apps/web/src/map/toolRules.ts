@@ -15,7 +15,7 @@
 
 import type { ElementKind } from '@wcad/geo-core';
 
-export type ToolName = 'pan' | 'select' | 'point' | 'line' | 'polyline' | 'polygon' | 'circle' | 'arc3';
+export type ToolName = 'pan' | 'select' | 'point' | 'line' | 'polyline' | 'polygon' | 'circle' | 'arc3' | 'text';
 
 /** The tool active when the app opens (knowledge/selection-spec.md §1). */
 export const DEFAULT_TOOL: ToolName = 'pan';
@@ -45,6 +45,7 @@ export const TOOL_GUIDE: Record<ToolName, string> = {
     'Backspace removes the last vertex, Esc cancels.',
   circle: 'Circle: click the centre, then click a point on the circle to set the radius. Esc cancels.',
   arc3: 'Arc: click the start point, a point on the arc, then the end point. Backspace undoes a point, Esc cancels.',
+  text: 'Text: click where the text starts (snapping works), type it (up to 100 characters), Enter saves. Esc stops.',
 };
 
 /** Minimum distinct vertices for a drawn shape to be stored. */

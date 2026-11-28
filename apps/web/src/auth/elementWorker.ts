@@ -8,8 +8,19 @@
 /// <reference lib="webworker" />
 import { type ElementFetchRequest, fetchElements } from './elementFetch.ts';
 
-/** Downloads and decodes working-copy batches off the main thread (performance spec I). */
-self.onmessage = async (e: MessageEvent<{ id: number; req: ElementFetchRequest }>) => {
-  const result = await fetchElements(e.data.req);
-  (self as unknown as Worker).postMessage({ id: e.data.id, result });
+/** Downloads and decodes working-copy batches off the main thread (performance spec I, R). */
+const running = new Map<number, AbortController>();
+
+self.onmessage = async (e: MessageEvent<{ id: number; req: ElementFetchRequest } | { abort: number }>) => {
+  if ('abort' in e.data) {
+    running.get(e.data.abort)?.abort();
+    running.delete(e.data.abort);
+    return;
+  }
+  const { id, req } = e.data;
+  const ctl = new AbortController();
+  running.set(id, ctl);
+  const result = await fetchElements(req, ctl.signal);
+  running.delete(id);
+  if (!ctl.signal.aborted) (self as unknown as Worker).postMessage({ id, result });
 };

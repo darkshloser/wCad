@@ -16,7 +16,9 @@ import { ELEMENTS_MEDIA_TYPE, type ElementRecord, decodeElements } from '@wcad/s
 export interface ElementFetchRequest {
   readonly url: string;
   readonly token: string | null;
-  readonly body: unknown;
+  /** GET for cells (cacheable by address, performance spec S); POST with `body` otherwise. */
+  readonly method?: 'GET' | 'POST';
+  readonly body?: unknown;
 }
 
 export interface ElementFetchStats {
@@ -29,26 +31,35 @@ export interface ElementFetchStats {
   readonly decodeMs: number;
   readonly bytes: number;
   readonly objects: number;
+  /** Answered by the browser's own cache: no server work at all (spec Q). */
+  readonly browserCache: boolean;
+  /** The server's cell cache: hit, miss, or null when not a cell. */
+  readonly serverCache: 'hit' | 'miss' | null;
 }
 
 export type ElementFetchResult =
   | { readonly ok: true; readonly truncated: boolean; readonly elements: ElementRecord[]; readonly stats: ElementFetchStats }
   | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string };
 
-export async function fetchElements(req: ElementFetchRequest): Promise<ElementFetchResult> {
+export const ABORTED: ElementFetchResult = { ok: false, status: 0, code: 'aborted', message: 'Cancelled: the view moved on.' };
+
+export async function fetchElements(req: ElementFetchRequest, signal?: AbortSignal): Promise<ElementFetchResult> {
   const t0 = performance.now();
+  const get = req.method === 'GET';
   let res: Response;
   try {
     res = await fetch(req.url, {
-      method: 'POST',
+      method: get ? 'GET' : 'POST',
       headers: {
         accept: ELEMENTS_MEDIA_TYPE,
-        'content-type': 'application/json',
+        ...(get ? {} : { 'content-type': 'application/json' }),
         ...(req.token ? { authorization: `Bearer ${req.token}` } : {}),
       },
-      body: JSON.stringify(req.body),
+      ...(get ? {} : { body: JSON.stringify(req.body) }),
+      ...(signal ? { signal } : {}),
     });
   } catch {
+    if (signal?.aborted) return ABORTED;
     return { ok: false, status: 0, code: 'unreachable', message: "Can't reach the wCAD server. Check your connection, or try again in a moment." };
   }
   if (!res.ok) {
@@ -60,7 +71,12 @@ export async function fetchElements(req: ElementFetchRequest): Promise<ElementFe
       message: String(data['message'] ?? `Request failed (${res.status})`),
     };
   }
-  const buffer = await res.arrayBuffer();
+  let buffer: ArrayBuffer;
+  try {
+    buffer = await res.arrayBuffer();
+  } catch {
+    return signal?.aborted ? ABORTED : { ok: false, status: 0, code: 'unreachable', message: 'The download was interrupted.' };
+  }
   const d0 = performance.now();
   const batch = decodeElements(buffer);
   const t1 = performance.now();
@@ -76,8 +92,24 @@ export async function fetchElements(req: ElementFetchRequest): Promise<ElementFe
       decodeMs: t1 - d0,
       bytes: buffer.byteLength,
       objects: batch.elements.length,
+      browserCache: fromBrowserCache(res.url || req.url),
+      serverCache: ((h) => (h === 'hit' || h === 'miss' ? h : null))(res.headers.get('x-wcad-cache')),
     },
   };
+}
+
+/**
+ * Whether the last response for `url` came from the browser's cache: Resource Timing reports no
+ * bytes transferred but a body (available in pages and workers).
+ */
+export function fromBrowserCache(url: string): boolean {
+  try {
+    const entries = performance.getEntriesByName(url) as PerformanceResourceTiming[];
+    const e = entries[entries.length - 1];
+    return e !== undefined && e.transferSize === 0 && e.decodedBodySize > 0;
+  } catch {
+    return false;
+  }
 }
 
 /** `db;dur=12.3;desc="4 queries", total;dur=20.1` → { db: 12.3, total: 20.1 }. */
@@ -125,11 +157,22 @@ export class ElementFetcher {
     }
   }
 
-  fetch(req: ElementFetchRequest): Promise<ElementFetchResult> {
-    if (!this.#worker) return fetchElements(req);
+  /** `signal` cancels the download (spec R): the promise then resolves with code 'aborted'. */
+  fetch(req: ElementFetchRequest, signal?: AbortSignal): Promise<ElementFetchResult> {
+    if (signal?.aborted) return Promise.resolve(ABORTED);
+    if (!this.#worker) return fetchElements(req, signal);
     const id = ++this.#seq;
     return new Promise((resolve) => {
       this.#pending.set(id, resolve);
+      signal?.addEventListener(
+        'abort',
+        () => {
+          this.#worker?.postMessage({ abort: id });
+          this.#pending.delete(id);
+          resolve(ABORTED);
+        },
+        { once: true },
+      );
       // Relative URLs resolve against the page, not the worker script.
       this.#worker!.postMessage({ id, req: { ...req, url: new URL(req.url, location.href).href } });
     });

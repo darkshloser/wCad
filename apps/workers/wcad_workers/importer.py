@@ -41,6 +41,7 @@ import psycopg
 from .entities import MappedEntity, MappingReport, map_entities
 from .profiling import MemoryProfile
 from .simplify import LOD_TOLERANCES, simplify
+from .text import text_bbox, text_params
 
 log = logging.getLogger(__name__)
 
@@ -392,7 +393,7 @@ def _copy_batch(
     """
     columns = (
         "project_id, layer_id, kind, srid, geom, z_values, params, "
-        "geom_lod1, geom_lod2, geom_lod3, bbox, bbox_diag, metadata, block_id, transform"
+        "geom_lod1, geom_lod2, geom_lod3, bbox, bbox_diag, metadata, block_id, transform, text"
         + (", import_id" if import_id is not None else "")
     )
     with cur.copy(f"COPY elements ({columns}) FROM STDIN") as copy:
@@ -406,6 +407,9 @@ def _copy_batch(
             # cull it from the tiles its symbol actually covers.
             if row.bbox_override is not None:
                 min_x, min_y, max_x, max_y = row.bbox_override
+            elif mapped.kind == "text":
+                # A text's footprint is its box, not its anchor (text spec §2).
+                min_x, min_y, max_x, max_y = text_bbox(mapped.coords[0], mapped.text or "", text_params(mapped.params))
             else:
                 min_x, min_y, max_x, max_y = bounds(mapped.coords)
             diag = math.hypot(max_x - min_x, max_y - min_y)
@@ -427,6 +431,7 @@ def _copy_batch(
                     json.dumps(mapped.metadata) if mapped.metadata else None,
                     row.block_id,
                     _pg_float_array(row.transform),
+                    mapped.text if mapped.kind == "text" else None,
                     *((import_id,) if import_id is not None else ()),
                 )
             )

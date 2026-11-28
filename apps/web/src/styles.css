@@ -254,3 +254,13 @@ button.danger { background: #9b2c2c; color: #fff; border-color: #9b2c2c; }
 .csv-summary tr.warn td.num { color: #f6ad55; }
 .csv-line { font-family: ui-monospace, monospace; max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .import-actions.left { justify-content: flex-start; margin-top: 8px; }
+
+/* ---- Text tool input (knowledge/text-spec.md §5). ---- */
+.text-placer { position: absolute; z-index: 40; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 420px; padding: 8px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); transform: translate(8px, 8px); }
+.text-placer > input { flex: 1 1 200px; }
+.text-placer label { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+.text-placer label input { width: 4.5em; }
+.text-placer .text-count { font-size: 11px; color: var(--muted); }
+.text-placer .error { flex-basis: 100%; margin: 2px 0 0; color: #fc8181; font-size: 12px; }
+.properties .text-edit { display: grid; grid-template-columns: auto 1fr; gap: 6px 8px; align-items: center; font-size: 12px; }
+.properties .text-edit input, .properties .text-edit select { width: 100%; }

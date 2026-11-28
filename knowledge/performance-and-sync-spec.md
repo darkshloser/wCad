@@ -96,12 +96,57 @@ What still needs a connection:
 - attributes of objects you haven't opened before;
 - creating projects, managing members, imports, and signing in again.
 
+## 5. Round 3 — faster client, less server load (agreed 2026-11-27)
+
+Agreed with the product owner after the review of 2026-11-27 (steps 0–8, in this order).
+
+### Q — measure first (step 0)
+- Tiles and API report their phases in `Server-Timing` (cache lookup, database, encoding, compression).
+- The status bar's details count requests started, cancelled and served from a cache, and the slowest frames (p95 frame time).
+- Numbers are reported from the product owner's stack; nothing is claimed as measured until then.
+
+### R — load after the view settles; cancel stale loads (step 1)
+- The editable copy loads only after the view has been still for **0.5 s**. A load still running when the view moves again is cancelled.
+- Tiles: during a zoom (wheel or pinch) no new tile is requested until the zoom ends, so in-between zoom levels are skipped; the tiles already loaded are shown scaled meanwhile. Pans load tiles at once (otherwise the screen would be blank while dragging); OpenLayers already drops tiles no longer in view from its queue.
+
+### S — the editable copy in fixed grid cells (step 2)
+- Cells are tiles of the project's tile pyramid, one zoom level coarser than the view (a cell is about 1,024 screen pixels wide). A view needs the cells under it plus a ring of half a view around it.
+- `GET /api/projects/:id/cells/:z/:x/:y?v=<edit counter>&e=<tile epoch>` returns every object touching the cell, in the binary format. A cell with more than `WORKING_SET_LIMIT` objects answers "too many" (and nothing else).
+- `v` is the client's edit counter when it asks. The answer is at least that new; the client then applies changes after `v` through the change check, as today. The server caches cells in Valkey (10 minutes) under project, epoch, cell, level of detail and `v`, so users with the same counter share them. The browser keeps them under their address.
+- Rights: a cell holds geometry only (no attributes) and is the same for everyone allowed to see the project's geometry; every request is still checked. If per-layer rights come later, the cache key must include them.
+- Budget: at most `WORKING_SET_LIMIT` objects are held. View cells load first, ring cells while the budget allows. When the view's own cells hold too many, the map stays on tiles only, as today.
+
+### T — no detailed tiles where cells are loaded (step 3)
+- A tile lying completely inside loaded cells is not requested: the editable copy already draws everything there.
+- Exception: cells with block references keep their tiles, because the editable copy draws a block reference only as its insertion point (blocks in the editable copy are Phase 4).
+
+### U — simplified geometry when zoomed out, exact on demand (step 4)
+- A cell carries the stored simplified geometry (`geom_lod1..3`) when its error is under half a screen pixel at that zoom, otherwise exact geometry. Arcs and circles always travel as their exact definition.
+- Exact geometry is fetched automatically, before it is used, for: selecting, snapping (objects near the cursor), editing, measuring and Properties. The coordinate readout and every saved coordinate are always exact.
+
+### V — keep cells between sessions (step 5)
+- Loaded cells are stored in the browser (IndexedDB) per user, project and tile epoch. On reopen they are drawn at once, then only changes since they were stored are fetched; if too much changed (or an import happened), the cell is fetched again.
+- Stored cells are deleted on sign-out and when the user's access to a project ends (the server then refuses the delta).
+
+### W — dense points merged (step 6)
+- In tiles, points closer than 2 pixels at that zoom are drawn as one dot. Nothing is merged in the editable copy.
+
+### X — compression (step 7)
+- Checked 2026-11-27: neither the API nor the tile service compressed responses.
+- Tiles and cells are stored compressed (gzip) in the caches, so each is compressed once; other API answers over 2 KB are compressed when sent.
+
+### Y — graphics card drawing (step 8)
+- The editable copy is drawn with WebGL where available, with automatic fallback to the 2D canvas, and a setting to switch it off. Checked on an Android tablet before it is the default there.
+
 ## 4. Limits and budgets
 
 | Name | Value |
 |---|---|
 | `WORKING_SET_LIMIT` | 20,000 objects |
 | Prefetch margin | half a view on each side |
+| Settle delay before loading | 0.5 s |
+| Cell size | one zoom level coarser than the view (≈ 1,024 px) |
+| Server cell cache | 10 minutes (Valkey) |
 | `WARM_MAX_TILES` | 1,024 tiles per prepared zoom level |
 | Rights cache | 30 s |
 | Change poll | 30 s while visible |

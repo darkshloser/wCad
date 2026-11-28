@@ -16,16 +16,24 @@
 
 export type Background = 'dark' | 'light';
 
+/**
+ * How the editable copy is drawn (performance spec Y): 'auto' = the graphics card (WebGL) where
+ * available, except on touch devices until they are verified; or chosen by the user.
+ */
+export type Graphics = 'auto' | 'webgl' | 'canvas';
+
 export interface ViewSettings {
   readonly basemap: boolean;
   readonly background: Background;
   readonly showPerf: boolean;
+  readonly graphics: Graphics;
 }
 
 export const DEFAULT_VIEW_SETTINGS: ViewSettings = Object.freeze({
   basemap: false,
   background: 'dark',
   showPerf: true,
+  graphics: 'auto',
 });
 
 /** Versioned so a future incompatible shape can be ignored rather than misread. */
@@ -45,11 +53,26 @@ export function parseViewSettings(raw: string | null | undefined): ViewSettings 
     basemap: typeof v['basemap'] === 'boolean' ? v['basemap'] : DEFAULT_VIEW_SETTINGS.basemap,
     background: v['background'] === 'light' || v['background'] === 'dark' ? v['background'] : DEFAULT_VIEW_SETTINGS.background,
     showPerf: typeof v['showPerf'] === 'boolean' ? v['showPerf'] : DEFAULT_VIEW_SETTINGS.showPerf,
+    graphics: v['graphics'] === 'webgl' || v['graphics'] === 'canvas' || v['graphics'] === 'auto' ? v['graphics'] : DEFAULT_VIEW_SETTINGS.graphics,
   };
 }
 
 export function serializeViewSettings(s: ViewSettings): string {
-  return JSON.stringify({ basemap: s.basemap, background: s.background, showPerf: s.showPerf });
+  return JSON.stringify({ basemap: s.basemap, background: s.background, showPerf: s.showPerf, graphics: s.graphics });
+}
+
+/**
+ * Whether to draw with WebGL. Never where the browser cannot; 'auto' keeps touch devices (tablets)
+ * on the 2D canvas until WebGL has been checked on one (spec Y).
+ */
+export function wantsWebGL(
+  setting: Graphics,
+  env: { readonly webglSupported: boolean; readonly coarsePointer: boolean; readonly failedRecently?: boolean },
+): boolean {
+  if (!env.webglSupported) return false;
+  // WebGL drew nothing here lately (spec Y): 'auto' stays on the canvas; an explicit choice still wins.
+  if (setting === 'auto') return !env.coarsePointer && env.failedRecently !== true;
+  return setting === 'webgl';
 }
 
 /** Minimal storage surface, so tests and private-mode browsers can substitute their own. */

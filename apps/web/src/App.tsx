@@ -16,8 +16,9 @@ import {
   resolveInput,
 } from '@wcad/geo-core';
 import type { ElementRecord } from '@wcad/store-contract';
+import { cellStoreFor, forgetLocalCells } from './auth/cellStore.ts';
 import { CadEngine, type ContextMenuRequest, type ToolName, type ViewState } from './map/engine.ts';
-import { type ViewSettings, loadViewSettings, saveViewSettings } from './viewSettings.ts';
+import { type ViewSettings, loadViewSettings, saveViewSettings, wantsWebGL } from './viewSettings.ts';
 import { loadSnapModes, saveSnapModes } from './snapSettings.ts';
 import type { SnapMode } from './map/snapping.ts';
 import { DEFAULT_TOOL, isDrawingTool } from './map/toolRules.ts';
@@ -29,6 +30,7 @@ import { type NetSnapshot, StatusBar } from './components/StatusBar.tsx';
 import { TopBar } from './shell/TopBar.tsx';
 import { MembersPanel } from './shell/MembersPanel.tsx';
 import { ImportDialog } from './shell/ImportDialog.tsx';
+import { TextPlacer, rememberTextHeight } from './components/TextPlacer.tsx';
 import { ImportsPanel } from './shell/ImportsPanel.tsx';
 import { STATUS_LABEL, isActive, progressPercent } from './import/importRules.ts';
 import { fitExtent, isZoomExtentsCommand, parseSavedView, savedViewKey } from './map/viewFit.ts';
@@ -116,6 +118,8 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
   // The properties panel opens only from the right-click menu, never on selection
   // (knowledge/selection-spec.md §4), so it tracks its own object rather than the selection.
   const [properties, setProperties] = useState<ElementRecord | null>(null);
+  // The Text tool's input box (text spec §5): where it was clicked.
+  const [textPlace, setTextPlace] = useState<{ at: readonly [number, number]; pixel: readonly [number, number] } | null>(null);
   const [menu, setMenu] = useState<ContextMenuRequest | null>(null);
   const [selectedCount, setSelectedCount] = useState(0);
   const [snapLabel, setSnapLabel] = useState('SNAP');
@@ -135,7 +139,8 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
       setStatus('You manage this project but have no access to its drawing. Add yourself as a member to see it.');
       return;
     }
-    const store = new RemoteStore(api, project.id);
+    // Cells are kept between sessions per user (performance spec V).
+    const store = new RemoteStore(api, project.id, cellStoreFor(me.id));
     storeRef.current = store;
     const engine = new CadEngine(
       mapRef.current,
@@ -153,6 +158,7 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
           setProperties((p) => (p && ids.includes(p.id) ? null : p));
         },
         onRequestTool: setTool,
+        onTextPlace: (at, pixel) => setTextPlace({ at, pixel }),
         // Objects in the working copy. Not a project-wide count: COUNT(*) over a 10M-object
         // project on every pan was itself a slow query (performance spec H).
         onElementsChanged: () => setCount(engineRef.current?.workingCount ?? 0),
@@ -165,6 +171,7 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
         onRemoteReload: () => void onReloadProject?.(),
         onZoomToData: () => void zoomToDataRef.current(),
         onViewChanged: (v) => saveView(project.id, v),
+        onGraphicsFallback: rememberWebGLFailure,
       },
       TILE_SERVICE_URL && project.tiling
         ? { tileServiceUrl: TILE_SERVICE_URL, projectExtent: project.tiling.extent, getToken: () => session.accessToken() }
@@ -185,6 +192,7 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
       },
     );
     engineRef.current = engine;
+    engine.setWebGL(wantsWebGL(viewRef.current.graphics, graphicsEnv()));
     engine.setReadOnly(!canEdit);
     engine.setBasemapVisible(view.basemap);
     engine.setBackground(viewRef.current.background);
@@ -275,6 +283,11 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
     engineRef.current?.setBasemapVisible(basemap);
   }, [basemap]);
 
+  // Graphics card drawing on or off at once, keeping what is loaded (performance spec Y).
+  useEffect(() => {
+    engineRef.current?.setWebGL(wantsWebGL(view.graphics, graphicsEnv()));
+  }, [view.graphics]);
+
   // The in-progress drawing style follows the drawing-area background (drawing-style spec §2).
   useEffect(() => {
     viewRef.current = view;
@@ -333,6 +346,12 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
         void zoomToData();
         return;
       }
+      // TEXT: the Text tool (text spec §5).
+      if (/^\s*text\s*$/i.test(text)) {
+        if (canEdit) setTool('text');
+        else setStatus('Your role in this project is read-only.');
+        return;
+      }
       try {
         const parsed = parseCoordinateInput(text);
         const point = resolveInput(parsed, lastPoint);
@@ -343,7 +362,7 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
         else throw err;
       }
     },
-    [lastPoint, zoomToData],
+    [lastPoint, zoomToData, canEdit],
   );
 
   const openProperties = useCallback(async (id: string) => {
@@ -393,7 +412,8 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
         me={me}
         onSwitchProject={onSwitchProject}
         onMembers={() => setMembersOpen(true)}
-        onSignOut={() => session.logout()}
+        // Sign-out deletes every cell kept on this device (performance spec V).
+        onSignOut={() => void forgetLocalCells(me.id).finally(() => session.logout())}
         onExportMyData={async () => {
           const data = await api.get<unknown>('/me/export');
           downloadJson('wcad-my-data.json', data);
@@ -439,6 +459,19 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
             setImportOpen({ file });
           }}
         />
+        {textPlace && (
+          <TextPlacer
+            pixel={textPlace.pixel}
+            onCancel={() => setTextPlace(null)}
+            onSave={async (content, height, rotation) => {
+              const problem = (await engineRef.current?.createText(textPlace.at, content, height, rotation)) ?? 'The map is not ready.';
+              if (problem) return problem;
+              rememberTextHeight(height);
+              setTextPlace(null);
+              return null;
+            }}
+          />
+        )}
         {menu?.kind === 'object' && (
           <div className="context-menu" role="menu" style={{ left: menu.pixel[0], top: menu.pixel[1] }}>
             <button role="menuitem" onClick={() => void openProperties(menu.elementId)}>
@@ -466,6 +499,17 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
           axisLabels={axisLabels}
           onClose={() => setProperties(null)}
           onSaveMetadata={saveMetadata}
+          onSaveText={async (id, content, params) => {
+            const problem = (await engineRef.current?.updateText(id, content, params)) ?? 'The map is not ready.';
+            if (problem) {
+              setStatus(problem);
+              return problem;
+            }
+            setStatus('Text saved.');
+            const [fresh] = (await storeRef.current?.getExact([id])) ?? [];
+            if (fresh) setProperties((p) => (p && p.id === id ? { ...fresh, metadata: p.metadata ?? {} } : p));
+            return null;
+          }}
           attributesVisible={canSeeAttributes}
           editable={canEdit}
         />
@@ -559,8 +603,63 @@ function ViewMenu(props: {
       >
         {mark(view.showPerf)}Performance readout
       </button>
+      <div className="menu-separator" />
+      {(() => {
+        const env = graphicsEnv();
+        const on = wantsWebGL(view.graphics, env);
+        return (
+          <button
+            role="menuitemcheckbox"
+            aria-checked={on}
+            disabled={!env.webglSupported}
+            title={
+              env.webglSupported
+                ? 'Draws the editable objects with the graphics card (WebGL). Turn off if drawing looks wrong on this device.'
+                : 'This browser or device does not offer WebGL.'
+            }
+            onClick={() => onChange({ graphics: on ? 'canvas' : 'webgl' })}
+          >
+            {mark(on)}Graphics card drawing (WebGL)
+          </button>
+        );
+      })()}
     </div>
   );
+}
+
+/** WebGL fell back to the canvas in this browser at (ms since epoch): 'auto' avoids it for a week. */
+const WEBGL_FAILED_KEY = 'wcad.webglFailedAt';
+const WEBGL_RETRY_MS = 7 * 24 * 3600 * 1000;
+
+function rememberWebGLFailure(): void {
+  try {
+    localStorage.setItem(WEBGL_FAILED_KEY, String(Date.now()));
+  } catch {
+    // Private mode: it is checked again next time.
+  }
+  graphicsEnvCache = null;
+}
+
+/** What the device offers for drawing (performance spec Y). Checked once. */
+let graphicsEnvCache: { webglSupported: boolean; coarsePointer: boolean; failedRecently: boolean } | null = null;
+function graphicsEnv(): { webglSupported: boolean; coarsePointer: boolean; failedRecently: boolean } {
+  if (graphicsEnvCache) return graphicsEnvCache;
+  let failedRecently = false;
+  try {
+    failedRecently = Date.now() - Number(localStorage.getItem(WEBGL_FAILED_KEY) ?? 0) < WEBGL_RETRY_MS;
+  } catch {
+    failedRecently = false;
+  }
+  let webglSupported = false;
+  try {
+    const c = document.createElement('canvas');
+    webglSupported = !!(c.getContext('webgl2') ?? c.getContext('webgl'));
+  } catch {
+    webglSupported = false;
+  }
+  const coarsePointer = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+  graphicsEnvCache = { webglSupported, coarsePointer, failedRecently };
+  return graphicsEnvCache;
 }
 
 function downloadJson(name: string, data: unknown): void {

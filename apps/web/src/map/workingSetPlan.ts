@@ -16,6 +16,9 @@ export interface LoadStats {
   readonly decodeMs: number;
   readonly bytes: number;
   readonly objects: number;
+  /** From the browser's cache or local storage: no server work (spec Q). */
+  readonly browserCache?: boolean;
+  readonly serverCache?: 'hit' | 'miss' | null;
 }
 
 export interface WorkingSetResult {
@@ -37,6 +40,23 @@ export interface ChangesResult {
 export interface WorkingSetSource {
   workingSet(bbox: BBox, opts?: { exclude?: BBox | null; limit?: number }): Promise<WorkingSetResult>;
   changesSince(since: string, bbox: BBox | null): Promise<ChangesResult>;
+  /**
+   * One cell of the editable copy (performance spec S): tile z/x/y of the project's pyramid, at
+   * least as new as edit counter `v`, for tile epoch `e`. Resolves null when `signal` aborted it.
+   */
+  cell?(
+    z: number,
+    x: number,
+    y: number,
+    opts: { v: string; e: string; lod: number; bbox: BBox; signal?: AbortSignal },
+  ): Promise<WorkingSetResult | null>;
+}
+
+/** The server answered that the project changed underneath (an import or undo): reload it. */
+export class StaleProjectError extends Error {
+  constructor() {
+    super('The project changed (an import or undo).');
+  }
 }
 
 export function isWorkingSetSource(store: unknown): store is WorkingSetSource {

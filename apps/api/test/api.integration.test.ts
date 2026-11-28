@@ -62,7 +62,7 @@ let STORE = '';
 beforeAll(async () => {
   db = await startTestDb();
   STORE = await mkdtemp(join(tmpdir(), 'wcad-store-'));
-  for (const n of ['owner', 'editor', 'viewer', 'outsider']) person(n);
+  for (const n of ['owner', 'editor', 'viewer', 'outsider', 'geoview']) person(n);
   person('admin', { isAdmin: true });
   person('grouped', { groups: ['Survey team'] });
   handle = createApi({
@@ -243,6 +243,99 @@ describe('working copy and change log (performance-and-sync spec)', () => {
     const { decodeElements } = await import('@wcad/store-contract');
     const batch = decodeElements(r.body as Uint8Array);
     expect(batch.elements.find((e) => e.id === first)?.coords[0]).toEqual([500_000, 4_650_000, 0]);
+  });
+
+  it('cells: built once per version, cached compressed, simplified when zoomed out (S, U, X)', async () => {
+    const { decodeElements } = await import('@wcad/store-contract');
+    const { gunzipSync } = await import('node:zlib');
+    const { cellZoomForResolution, createTileScheme, resolution, tileContaining } = await import('@wcad/tiling');
+    // A zigzag 100 m long with 0.4 m wiggles: gone at 1 m simplification, kept exact.
+    const zigzag = Array.from({ length: 21 }, (_, i) => [500_100 + i * 5, 4_650_100 + (i % 2) * 0.4, 0]);
+    const line = await call('editor', 'POST', `/projects/${P}/commit`, {
+      changes: [{ op: 'create', element: { layerId: 'default', kind: 'polyline', crs: 'EPSG:7801', coords: zigzag } }],
+    });
+    const lineId = b(line).ids[0] as string;
+    const detail = b(await call('viewer', 'GET', `/projects/${P}`));
+    const scheme = createTileScheme(detail.crs, detail.tiling.extent, { maxZoom: 24 });
+    const get = (who: string, z: number, v = detail.editSeq as string, e = detail.tileEpoch as string, at: [number, number] = [500_105, 4_650_100]) => {
+      const t = tileContaining(scheme, z, at)!;
+      return handle({
+        method: 'GET',
+        path: `/projects/${P}/cells/${t.z}/${t.x}/${t.y}`,
+        params: {},
+        query: new URLSearchParams({ v, e }),
+        headers: { authorization: `Bearer ${who}` },
+        body: undefined,
+        ip: '10.9.9.8',
+      });
+    };
+    const fine = cellZoomForResolution(scheme, 0.05);
+    const r1 = await get('viewer', fine);
+    expect(r1.status).toBe(200);
+    expect(r1).toMatchObject({ gzipped: true, contentType: 'application/vnd.wcad.elements', headers: { 'x-wcad-cache': 'miss' } });
+    expect(r1.headers!['cache-control']).toContain('immutable');
+    const exact = decodeElements(gunzipSync(r1.body as Uint8Array)).elements.find((e) => e.id === lineId)!;
+    expect(exact.coords).toHaveLength(21);
+    expect((await get('viewer', fine)).headers!['x-wcad-cache']).toBe('hit');
+
+    // Zoomed out: the cell carries the simplified line (error under half a pixel there).
+    const coarse = cellZoomForResolution(scheme, 20);
+    expect(resolution(scheme, coarse + 1)).toBeGreaterThan(2);
+    const simplified = decodeElements(gunzipSync((await get('viewer', coarse)).body as Uint8Array)).elements.find((e) => e.id === lineId)!;
+    expect(simplified.coords.length).toBeLessThan(21);
+    expect(simplified.coords[0]!.slice(0, 2)).toEqual(zigzag[0]!.slice(0, 2)); // exact vertex, Z dropped (display only)
+
+    // An import or undo since (another epoch), a version not reached yet, no rights, bad addresses.
+    expect((await get('viewer', fine, detail.editSeq, String(Number(detail.tileEpoch) + 1))).status).toBe(409);
+    expect((await get('viewer', fine, String(BigInt(detail.editSeq) + 1000n))).status).toBe(409);
+    expect((await get('outsider', fine)).status).toBe(404);
+    expect((await get('viewer', fine, 'x')).status).toBe(400);
+  });
+
+  it('texts: content and box saved, 100 characters at most, readable by Geometry viewers (text spec)', async () => {
+    const text = (content: unknown, params: Record<string, number> = { height: 2.5 }) => ({
+      op: 'create',
+      element: { layerId: 'default', kind: 'text', crs: 'EPSG:7801', coords: [[500_200, 4_650_200, 0]], text: content, params },
+    });
+    expect((await call('editor', 'POST', `/projects/${P}/commit`, { changes: [text('x'.repeat(101))] })).status).toBe(400);
+    expect((await call('editor', 'POST', `/projects/${P}/commit`, { changes: [text('ok', { height: 0 })] })).status).toBe(400);
+    const r = await call('editor', 'POST', `/projects/${P}/commit`, {
+      changes: [text('Шахта 7', { height: 2, rotation: 0, widthFactor: 1, halign: 1, valign: 2 })],
+    });
+    expect(r.status).toBe(200);
+    const id = b(r).ids[0] as string;
+    // A Geometry viewer cannot read attributes, but sees the drawing's texts.
+    await call('geoview', 'GET', '/me');
+    expect((await call('owner', 'POST', `/projects/${P}/members`, { type: 'user', email: 'geoview@api.test', role: 'geometry_viewer' })).status).toBe(201);
+    const [seen] = b(await call('geoview', 'POST', `/projects/${P}/exact`, { ids: [id] })).elements;
+    expect(seen).toMatchObject({ kind: 'text', text: 'Шахта 7', params: { height: 2, halign: 1, valign: 2 } });
+    // Its footprint is the text's box (7 characters × 0.6 × 2 m wide, 2 m tall, centred).
+    expect(seen.bbox).toEqual([500_200 - 4.2, 4_650_199, 500_200 + 4.2, 4_650_201]);
+    // Editing the content keeps the rules.
+    expect((await call('editor', 'POST', `/projects/${P}/commit`, { changes: [{ op: 'update', id, baseVersion: 1, element: { text: 'y'.repeat(101), params: { height: 2 } } }] })).status).toBe(400);
+    const edited = await call('editor', 'POST', `/projects/${P}/commit`, {
+      changes: [{ op: 'update', id, baseVersion: 1, element: { text: 'Шахта 8', params: { height: 3, rotation: 0, widthFactor: 1, halign: 0, valign: 0 } } }],
+    });
+    expect(edited.status).toBe(200);
+    const [after] = b(await call('viewer', 'POST', `/projects/${P}/exact`, { ids: [id] })).elements;
+    expect(after).toMatchObject({ text: 'Шахта 8', version: 2, bbox: [500_200, 4_650_200, 500_200 + 0.6 * 3 * 7, 4_650_203] });
+  });
+
+  it('migration 010 moves texts imported before it out of the attributes', async () => {
+    const layer = (await db.owner.query('SELECT id FROM layers WHERE project_id = $1 ORDER BY id LIMIT 1', [P])).rows[0].id;
+    const old = await db.owner.query(
+      `INSERT INTO elements (project_id, layer_id, kind, srid, geom, bbox, bbox_diag, metadata)
+       VALUES ($1, $2, 7, 7801, ST_SetSRID(ST_MakePoint(500300, 4650300), 7801), 'BOX(500300 4650300,500300 4650300)'::box2d, 0,
+               '{"text": "OLD 1", "height": 2, "owner": "city"}') RETURNING id`,
+      [P, layer],
+    );
+    const { readFileSync } = await import('node:fs');
+    await db.owner.query(readFileSync(new URL('../../../docker/postgis/migrations/010_text.sql', import.meta.url), 'utf8'));
+    const row = (await db.owner.query('SELECT text, params, metadata, bbox::text AS bbox FROM elements WHERE id = $1', [old.rows[0].id])).rows[0];
+    expect(row.text).toBe('OLD 1');
+    expect(row.params).toMatchObject({ height: 2, rotation: 0, halign: 0, valign: 0 });
+    expect(row.metadata).toEqual({ owner: 'city' });
+    expect(row.bbox).toBe('BOX(500300 4650300,500306 4650302)');
   });
 
   it('deletes are logged, and a client too far behind is told to reload', async () => {

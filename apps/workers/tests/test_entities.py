@@ -125,13 +125,15 @@ def test_missing_layer_falls_back_to_zero():
     assert map_entity(e).layer == "0"
 
 
-def test_text_keeps_its_content_as_metadata():
+def test_text_keeps_its_content_and_height_as_text_fields():
+    # Text spec §2: content in its own field, height in params — not among the attributes.
     e = Stub("TEXT", insert=(5.0, 6.0, 0.0), text="ID-1234", height=2.5, layer="ANNOTATION")
     m = map_entity(e)
 
     assert m.kind == "text"
-    assert m.metadata["text"] == "ID-1234"
-    assert m.metadata["height"] == 2.5
+    assert m.text == "ID-1234"
+    assert m.params["height"] == 2.5
+    assert m.metadata is None
 
 
 def test_insert_stores_placement_not_exploded_geometry():

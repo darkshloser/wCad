@@ -25,6 +25,12 @@ export interface ElementRecord {
   readonly coords: ReadonlyArray<readonly number[]>;
   /** Canonical parametric definition for arcs and circles. */
   readonly params?: Readonly<Record<string, number>> | undefined;
+  /**
+   * Content of a `text` object (knowledge/text-spec.md). Drawing content, not an attribute: seen
+   * by every role that sees the drawing. Its height, rotation, alignment and width factor are in
+   * `params` (TEXT_PARAMS).
+   */
+  readonly text?: string | undefined;
   /** Free-form JSON metadata. Fetched lazily, never on the render path. */
   readonly metadata?: Readonly<Record<string, unknown>> | undefined;
   readonly version: number;

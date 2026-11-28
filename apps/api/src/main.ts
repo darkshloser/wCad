@@ -6,10 +6,12 @@
 // is prohibited. See the LICENSE file at the root of this repository.
 
 import { type IncomingMessage, type ServerResponse, createServer } from 'node:http';
+import Redis from 'ioredis';
 import pg from 'pg';
 import { asService, createTokenVerifier } from '@wcad/access';
 import { fallbackExtentFromEnv } from '@wcad/store-postgis';
 import { createApi } from './app.ts';
+import { type CellCache, MemoryCellCache, ValkeyCellCache, gunzip, gzip } from './cells.ts';
 import { DEFAULT_CHUNK_BYTES, DEFAULT_MAX_BYTES, expireImportFiles } from './imports.ts';
 import { KeycloakAdmin } from './keycloak.ts';
 import { type RequestTiming, instrumentPool, requestTiming, serverTimingHeader } from './timing.ts';
@@ -46,7 +48,14 @@ const UPLOAD_INCOMPLETE_HOURS = Number(env['UPLOAD_INCOMPLETE_HOURS'] ?? 4);
 const IMPORT_MAX_BYTES = Number(env['IMPORT_MAX_BYTES'] ?? DEFAULT_MAX_BYTES);
 const IMPORT_DELETE_FILE_ON_SUCCESS = !/^(false|0|no|off)$/i.test(env['IMPORT_DELETE_FILE_ON_SUCCESS'] ?? 'true');
 
+// Built cells of the editable copy (performance spec S): shared in Valkey like tiles; in memory
+// when no Valkey is configured.
+const cellCache: CellCache = env['VALKEY_URL']
+  ? new ValkeyCellCache(new Redis(env['VALKEY_URL'], { lazyConnect: false, maxRetriesPerRequest: 1, enableOfflineQueue: false }))
+  : new MemoryCellCache();
+
 const handle = createApi({
+  cellCache,
   imports: {
     objectStore: OBJECT_STORE,
     maxBytes: IMPORT_MAX_BYTES,
@@ -77,7 +86,7 @@ const server = createServer((req, res) => {
 async function serve(req: IncomingMessage, res: ServerResponse, timing: RequestTiming, started: number): Promise<void> {
   // CORS: only the wCAD web app may call the API from a browser.
   res.setHeader('access-control-allow-origin', WEB_ORIGIN);
-  res.setHeader('access-control-expose-headers', 'server-timing');
+  res.setHeader('access-control-expose-headers', 'server-timing, x-wcad-cache');
   res.setHeader('vary', 'origin');
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -94,7 +103,7 @@ async function serve(req: IncomingMessage, res: ServerResponse, timing: RequestT
   try {
     body = await readJson(req);
   } catch (err) {
-    send(res, (err as { status?: number }).status ?? 400, { error: 'bad_request', message: (err as Error).message });
+    void send(res, (err as { status?: number }).status ?? 400, { error: 'bad_request', message: (err as Error).message });
     return;
   }
 
@@ -108,16 +117,25 @@ async function serve(req: IncomingMessage, res: ServerResponse, timing: RequestT
     ip: clientAddress(req),
   });
   res.setHeader('server-timing', serverTimingHeader(timing, performance.now() - started));
+  const acceptsGzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''));
   if (response.contentType && response.body instanceof Uint8Array) {
+    // Cached cells are stored compressed (performance spec X): sent as they are, or unpacked for
+    // the rare client that does not accept gzip.
+    let body = Buffer.from(response.body.buffer, response.body.byteOffset, response.body.byteLength);
+    const encoded = response.gzipped === true && acceptsGzip;
+    if (response.gzipped === true && !acceptsGzip) body = await gunzip(body);
     res.writeHead(response.status, {
       'content-type': response.contentType,
-      'content-length': String(response.body.length),
+      'content-length': String(body.length),
       'cache-control': 'no-store',
+      vary: 'origin, accept-encoding',
+      ...(encoded ? { 'content-encoding': 'gzip' } : {}),
+      ...(response.headers ?? {}),
     });
-    res.end(Buffer.from(response.body.buffer, response.body.byteOffset, response.body.byteLength));
+    res.end(body);
     return;
   }
-  send(res, response.status, response.body);
+  await send(res, response.status, response.body, acceptsGzip);
 }
 
 /**
@@ -134,14 +152,23 @@ function clientAddress(req: IncomingMessage): string {
   return req.socket.remoteAddress ?? 'unknown';
 }
 
-function send(res: ServerResponse, status: number, body: unknown): void {
+/** JSON answers over this size are compressed when the client accepts it (performance spec X). */
+const COMPRESS_FROM_BYTES = 2048;
+
+async function send(res: ServerResponse, status: number, body: unknown, acceptsGzip = false): Promise<void> {
   const text = body === undefined ? '' : JSON.stringify(body);
+  const raw = Buffer.from(text);
+  const compress = acceptsGzip && raw.length >= COMPRESS_FROM_BYTES;
+  // Level 4: most of the size win for a fraction of the CPU of the default.
+  const out = compress ? await gzip(raw, { level: 4 }) : raw;
   res.writeHead(status, {
     'content-type': 'application/json',
-    'content-length': String(Buffer.byteLength(text)),
+    'content-length': String(out.length),
     'cache-control': 'no-store',
+    vary: 'origin, accept-encoding',
+    ...(compress ? { 'content-encoding': 'gzip' } : {}),
   });
-  res.end(text);
+  res.end(out);
 }
 
 async function readJson(req: IncomingMessage): Promise<unknown> {

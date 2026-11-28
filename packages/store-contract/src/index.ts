@@ -10,3 +10,4 @@ export * from './kinds.ts';
 export * from './memoryStore.ts';
 export * from './conformance.ts';
 export * from './wireFormat.ts';
+export * from './text.ts';

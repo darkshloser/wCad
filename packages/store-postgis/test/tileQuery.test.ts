@@ -32,14 +32,22 @@ describe('tile query construction', () => {
     expect(params[11]).toBe('PARCELS');
   });
 
-  it('draws points at every zoom: own branch, no size cull, even thinning (2026-11-27)', () => {
-    const { sql } = buildTileQuery(base);
+  it('draws points at every zoom: own branch, no size cull, one per 2 px, even thinning (spec W)', () => {
+    const { sql, params } = buildTileQuery(base);
+    expect(params[12]).toBe(base.resolution * 2);
     const points = sql.slice(sql.indexOf('points AS ('), sql.indexOf('combined AS ('));
     expect(points).toContain('e.kind = 1');
     expect(points).toContain('e.bbox_diag < $10');
-    expect(points).toContain('ORDER BY hashint8(e.id)');
+    expect(points).toContain('DISTINCT ON (floor(ST_X(e.geom) / $13), floor(ST_Y(e.geom) / $13))');
+    expect(points).toContain('ORDER BY d.h');
     expect(points).toContain('LIMIT $11');
     expect(sql).toMatch(/UNION ALL\s+SELECT \* FROM points/);
+  });
+
+  it('never puts texts into tiles (text spec §1)', () => {
+    const { sql } = buildTileQuery(base);
+    const picked = sql.slice(sql.indexOf('picked AS ('), sql.indexOf('instanced AS ('));
+    expect(picked).toContain('e.kind <> 7');
   });
 
   it('passes the tile envelope and SRID in the expected order', () => {

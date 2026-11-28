@@ -56,7 +56,7 @@ sign-in and sign-out pages, which are page navigations, not fetches. See §4 for
 | Service | Image / build | Host port | Internal address | Purpose | Depends on |
 |---|---|---|---|---|---|
 | `postgis` | `postgis/postgis:16-3.4` | 5432 | `postgis:5432` | PostgreSQL + PostGIS. Holds database `wcad` (drawings, rights, jobs, audit) and database `keycloak` (identity) | — |
-| `valkey` | `valkey/valkey:8.1-alpine` | 6379 | `valkey:6379` | Hot tile cache (BSD fork of Redis; Redis itself is not used for licence reasons) | — |
+| `valkey` | `valkey/valkey:8.1-alpine` | 6379 | `valkey:6379` | Hot tile cache, and the API's cache of built cells of the editable copy (BSD fork of Redis; Redis itself is not used for licence reasons) | — |
 | `keycloak` | `quay.io/keycloak/keycloak:26.0.7`, `start-dev --import-realm` | 8080 | `keycloak:8080`, management `:9000` | Identity provider (OIDC). Realm `wcad` imported from `docker/keycloak/realm/` on first start | postgis healthy |
 | `web` | `docker/web.Dockerfile` target `dev` | 5173 | `web:5173` | Vite dev server for `apps/web`; **reverse proxy** for `/api`, `/tile-service`, `/idp` | — |
 | `api` | `docker/api.Dockerfile` target `dev` | 3000 | `api:3000` | API: registration, projects, members, objects, GDPR (`apps/api`) | postgis, valkey |
@@ -81,7 +81,7 @@ users. The other ports are published for development and debugging.
 | Volume | Mounted in | Contents |
 |---|---|---|
 | `pgdata` | postgis | All PostgreSQL data (both databases). **Back this up.** |
-| `valkeydata` | valkey | Hot tile cache (append-only file); disposable |
+| `valkeydata` | valkey | Hot tile cache and cell cache (`cell:*`, 10-minute TTL) (append-only file); disposable |
 | `objectstore` | api, tiles, workers at `/var/lib/wcad/objects` | Cold tile cache (`tiles/`, keys tagged with the tile grid) and uploaded import files (`uploads/<project>/<upload>.dxf` or `.csv`, plus `<upload>.errors.csv` for a CSV check; chunks in `uploads/<project>/<upload>/` while uploading). Upload files are deleted as soon as their import succeeded or was cancelled; failed ones after 5 days; never-completed uploads after 4 hours |
 | `*_node_modules` | web, api, tiles, test, e2e | Installed packages per container. Disposable: delete when a dependency changes and the container can't find it |
 
@@ -95,7 +95,7 @@ users. The other ports are published for development and debugging.
 
 Schema:
 - `docker/postgis/init.sql` runs once, on an empty data directory.
-- Migrations live in `docker/postgis/migrations/` (`001_block_geometry.sql`, `002_access_control.sql`, `003_repair_drawn_curves.sql`, `004_scale.sql`, `005_imports.sql`, `006_release_import_file.sql`, `007_data_extent.sql`, `008_tile_epoch.sql`, `009_csv_import.sql`).
+- Migrations live in `docker/postgis/migrations/` (`001_block_geometry.sql`, `002_access_control.sql`, `003_repair_drawn_curves.sql`, `004_scale.sql`, `005_imports.sql`, `006_release_import_file.sql`, `007_data_extent.sql`, `008_tile_epoch.sql`, `009_csv_import.sql`, `010_text.sql`).
 - Migration 004 (`knowledge/performance-and-sync-spec.md`) adds:
   - `projects.edit_seq` and `projects.changes_floor`;
   - `element_changes`, partitioned by month and maintained daily by the API;
@@ -160,14 +160,27 @@ Configured in `apps/web/vite.config.ts` (targets from `API_PROXY_TARGET`, `TILES
 4. RLS policies decide what is visible or writable. Attributes come only through `element_metadata()`, which checks the permission and writes an audit entry.
 5. Every response carries `Server-Timing` (`db`, `total`).
 
-### Working copy (exact objects the user can select, snap to and edit)
-1. The engine asks `POST /api/projects/:id/working-set` for the view plus half a view on every side, excluding the area it already holds.
-2. The request is made from a Web Worker with `Accept: application/vnd.wcad.elements`. The binary reply is decoded in the worker.
-3. The API counts first and stops at 20,001. If the area holds more, it answers `truncated` and the map shows tiles only.
-4. Panning or zooming inside the loaded area makes no request.
-5. Snapping searches the working copy's spatial index locally.
-6. Own saves are added to the working copy from the commit reply, with no reload.
-7. Every 30 s, `GET /changes?since=<edit_seq>&bbox=` brings in colleagues' edits.
+### Working copy (objects the user can select, snap to and edit) — in cells (performance spec R–V)
+1. **When:** the engine loads 0.5 s after the view stops moving, and cancels a load still running when it moves again (`SettledLoader`, `apps/web/src/map/loadRules.ts`).
+2. **What:** cells, which are tiles of the project's own pyramid one zoom coarser than the view. View cells come first, nearest the centre, then a ring of half a view (`cellPlan.ts`). A coarser cell already held answers for its finer cells; cells outside the ring are let go.
+3. **Request:** `GET /api/projects/:id/cells/:z/:x/:y?v=<edit counter>&e=<tile epoch>`, made from a Web Worker (cancellable) with `Accept: application/vnd.wcad.elements`.
+   - `api` checks the rights, then looks in Valkey (`cell:<project>:<epoch>:<z/x/y>:<lod>:<v>`, 10 minutes). On a miss it builds the cell as `wcad_app`: count first, stop at 20,001 (more → `truncated`), objects at the level of detail the zoom can show (`geom_lod1..3`, exact for curves), WCE1, gzip. It stores the compressed bytes.
+   - The answer is sent compressed (`content-encoding: gzip`) with `cache-control: private, max-age=31536000, immutable` and `x-wcad-cache: hit|miss`.
+   - A read copy that has not reached `v` is not used for building; the primary is.
+   - A wrong `e` (an import or undo since) answers 409 `stale_epoch`; the client re-reads the project.
+4. **Kept between sessions:** each cell is also stored in the browser's IndexedDB (`wcad-cells-<user id>`, at most 3,000 cells). On reopen a kept cell is used after `GET /changes?since=<its version>&bbox=<cell>` brings it up to date; if too much changed, it is fetched again. Sign-out deletes the database. A 403/404 deletes the project's cells.
+5. **Too many:** when the view's own cells hold more than 20,000 objects, the map shows tiles only, as before.
+6. **Exact geometry:** objects from simplified cells are fetched exact (`POST /exact`) before selecting or snapping to them.
+7. **Hit testing** is done from geometry and the source's spatial index (`hitTest.ts`), whichever renderer draws.
+8. **Drawing:** WebGL (`WebGLVectorLayer`) where available. Touch devices use the 2D canvas by default until checked. If WebGL draws nothing within 4 s, the engine switches to canvas, and the automatic setting avoids WebGL for 7 days in that browser. Selection highlights are drawn on a canvas overlay. The setting is in the View menu.
+9. **Snapping** searches the working copy locally. Own saves are added from the commit reply. Every 30 s, `GET /changes?since=<edit_seq>&bbox=` brings in colleagues' edits.
+
+`POST /api/projects/:id/working-set` (area-based) stays for stores without cells and for tools.
+
+**Texts** (`knowledge/text-spec.md`) are part of the working copy only, never of tiles:
+- Content is stored in `elements.text` (readable by `wcad_app`, so Geometry viewers see it), and height, rotation, alignment and width factor in `params`. The stored `bbox` is the text's box.
+- The binary element format carries the content (element flag bit 2, format version 2). Cell addresses carry `&f=<format version>`, and the cell cache key and the browser's kept cells include it, so cells in an older format are never reused.
+- The browser draws texts on their own canvas layer (also when WebGL draws the rest).
 
 ### Tiles
 1. The browser (OpenLayers) requests `/tile-service/tiles/:project/{z}/{x}/{y}.mvt` with the bearer token.
@@ -182,7 +195,9 @@ Configured in `apps/web/vite.config.ts` (targets from `API_PROXY_TARGET`, `TILES
    - after edits, by stale-while-revalidate: the old tile is served while a new one is built.
 
    Detailed tiles are evicted after edits and rebuilt on the next request.
-6. **Cache keys:** `<gridTag>-<tile_epoch>r<TILE_RENDER_VERSION>:<project>/<z>/<x>/<y>[?l=layers]`.
+6. **Cache keys:** `<gridTag>-<tile_epoch>r<TILE_RENDER_VERSION>:<project>/<z>/<x>/<y>[?l=layers]`. Stored gzip-compressed (spec X) and sent as `content-encoding: gzip`; `Server-Timing` reports `dirty`, `cache` (hit/miss, with its time) and `total`.
+   - The browser does not request a tile that lies completely inside loaded editable cells without block references (spec T). During a zoom, only the final level's tiles are queued (spec R).
+   - Points: one per 2-pixel cell at each zoom (spec W).
    - `TILE_RENDER_VERSION` (`packages/tiling`) is raised whenever tile content changes for existing data; addresses also carry it as `&r=`, so neither the server cache nor browsers reuse older tiles.
    - Points: their own branch of the tile query, without the small-feature cull (a point has no size), drawn at a fixed 2 px radius at every zoom; above the per-layer cap a tile keeps an even sample (ordered by `hashint8(id)`).
    - `gridTag` fingerprints the grid (origin, zoom-0 size), so a grown extent never reuses old tiles.
@@ -253,7 +268,7 @@ Defaults are in `docker-compose.yml`; overrides go in `.env` (see `.env.example`
 | `VITE_API_URL`, `VITE_TILE_SERVICE_URL`, `VITE_OIDC_TOKEN_URL` | web (browser) | Same-origin paths `/api`, `/tile-service`, `/idp/…/token` |
 | `VITE_OIDC_AUTHORITY`, `VITE_OIDC_CLIENT_ID` | web (browser) | Keycloak realm URL for sign-in navigation; client `wcad-web` |
 | `API_PROXY_TARGET`, `TILES_PROXY_TARGET`, `IDP_PROXY_TARGET` | web (dev server) | Where the proxy forwards |
-| `VALKEY_URL`, `TILE_CACHE_PATH`, `OBJECT_STORE_PATH` | api, tiles, workers | Caches and file storage |
+| `VALKEY_URL`, `TILE_CACHE_PATH`, `OBJECT_STORE_PATH` | api, tiles, workers | Caches and file storage; the API keeps built cells in Valkey (in memory when unset) |
 | `PROJECT_SRID` | tiles, workers | Default SRID (32635) |
 | `TILES_URL`, `WEB_URL` | workers | Tile refresh call; links |
 

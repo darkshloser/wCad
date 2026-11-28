@@ -18,9 +18,13 @@ import {
   type SnapVertex,
   codeToKind,
   kindToCode,
+  textBBox,
+  textParams,
 } from '@wcad/store-contract';
 import {
   DEFAULT_TILE_ELEMENT_CAP,
+  LOD_COLUMNS,
+  type LodLevel,
   type TileCoord,
   type TileScheme,
   dirtyTilesForEdit,
@@ -72,10 +76,10 @@ export class PostgresStore implements GeometryStore {
   async getExact(ids: readonly string[]): Promise<ElementRecord[]> {
     if (ids.length === 0) return [];
     const { rows } = await this.#pool.query(
-      `SELECT id::text, project_id::text, layer_id::text, kind, srid, params, version,
+      `SELECT id::text, project_id::text, layer_id::text, kind, srid, params, text, version,
               encode(ST_AsEWKB(geom), 'hex') AS geom_hex,
               z_values,
-              Box2D(geom)::text AS bbox_text
+              (CASE WHEN kind = 7 THEN bbox ELSE Box2D(geom) END)::text AS bbox_text
          FROM elements
         WHERE id = ANY($1::bigint[]) AND deleted_at IS NULL`,
       [ids],
@@ -86,10 +90,10 @@ export class PostgresStore implements GeometryStore {
   async queryBBox(projectId: string, bbox: BBox, opts: QueryOptions = {}): Promise<ElementRecord[]> {
     const params: unknown[] = [projectId, bbox[0], bbox[1], bbox[2], bbox[3], this.#srid];
     let sql = `
-      SELECT id::text, project_id::text, layer_id::text, kind, srid, params, version,
+      SELECT id::text, project_id::text, layer_id::text, kind, srid, params, text, version,
              encode(ST_AsEWKB(geom), 'hex') AS geom_hex,
              z_values,
-             Box2D(geom)::text AS bbox_text
+             (CASE WHEN kind = 7 THEN bbox ELSE Box2D(geom) END)::text AS bbox_text
         FROM elements
        WHERE project_id = $1
          AND deleted_at IS NULL
@@ -119,6 +123,41 @@ export class PostgresStore implements GeometryStore {
    * were loaded with it and are skipped. No ORDER BY — the client does not need one, and sorting
    * would force reading every matching row before the first is returned.
    */
+  /**
+   * One cell of the working copy (performance spec S, U): every live object touching `bbox`, at
+   * level of detail `lod` (0 = exact). Arcs and circles always come exact (the client draws them
+   * from their definition), and an object without a simplified form at that level comes exact.
+   * Simplified forms drop Z: they are for display only, and exact geometry is fetched before use.
+   * Truncated — nothing returned — when more than `limit` objects touch the cell.
+   */
+  async cell(
+    projectId: string,
+    bbox: BBox,
+    opts: { limit: number; lod: LodLevel },
+  ): Promise<{ truncated: boolean; elements: ElementRecord[] }> {
+    const params: unknown[] = [projectId, bbox[0], bbox[1], bbox[2], bbox[3], this.#srid];
+    const where = 'project_id = $1 AND deleted_at IS NULL AND geom && ST_MakeEnvelope($2, $3, $4, $5, $6)';
+    const limit = Math.max(0, Math.floor(opts.limit));
+    const counted = await this.#pool.query(
+      `SELECT count(*)::int AS n FROM (SELECT 1 FROM elements WHERE ${where} LIMIT ${limit + 1}) s`,
+      params,
+    );
+    if ((counted.rows[0]?.n ?? 0) > limit) return { truncated: true, elements: [] };
+    const column = LOD_COLUMNS[opts.lod];
+    // Interpolated identifier from a fixed internal map, never user input.
+    if (!/^geom(_lod[123])?$/.test(column)) throw new Error(`Unknown LOD column ${column}`);
+    const exact = `kind IN (${kindToCode('arc')}, ${kindToCode('circle')}) OR ${column} IS NULL`;
+    const geom = opts.lod === 0 ? 'geom' : `CASE WHEN ${exact} THEN geom ELSE ${column} END`;
+    const z = opts.lod === 0 ? 'z_values' : `CASE WHEN ${exact} THEN z_values ELSE NULL END`;
+    const { rows } = await this.#pool.query(
+      `SELECT id::text, project_id::text, layer_id::text, kind, srid, params, text, version,
+              encode(ST_AsEWKB(${geom}), 'hex') AS geom_hex, ${z} AS z_values, (CASE WHEN kind = 7 THEN bbox ELSE Box2D(geom) END)::text AS bbox_text
+         FROM elements WHERE ${where}`,
+      params,
+    );
+    return { truncated: false, elements: rows.map(rowToRecord) };
+  }
+
   async workingSet(
     projectId: string,
     bbox: BBox,
@@ -137,8 +176,8 @@ export class PostgresStore implements GeometryStore {
     );
     if ((counted.rows[0]?.n ?? 0) > limit) return { truncated: true, elements: [] };
     const { rows } = await this.#pool.query(
-      `SELECT id::text, project_id::text, layer_id::text, kind, srid, params, version,
-              encode(ST_AsEWKB(geom), 'hex') AS geom_hex, z_values, Box2D(geom)::text AS bbox_text
+      `SELECT id::text, project_id::text, layer_id::text, kind, srid, params, text, version,
+              encode(ST_AsEWKB(geom), 'hex') AS geom_hex, z_values, (CASE WHEN kind = 7 THEN bbox ELSE Box2D(geom) END)::text AS bbox_text
          FROM elements WHERE ${where}`,
       params,
     );
@@ -393,7 +432,7 @@ export class PostgresStore implements GeometryStore {
     if (change.op === 'delete') {
       const { rows } = await client.query(
         `UPDATE elements SET deleted_at = now(), version = version + 1
-          WHERE id = $1::bigint RETURNING Box2D(geom)::text AS bbox_text`,
+          WHERE id = $1::bigint RETURNING (CASE WHEN kind = 7 THEN bbox ELSE Box2D(geom) END)::text AS bbox_text`,
         [change.id],
       );
       const before = rows[0] ? parseBox2d(rows[0].bbox_text as string) : null;
@@ -411,12 +450,12 @@ export class PostgresStore implements GeometryStore {
       const { rows } = await client.query(
         `INSERT INTO elements
            (project_id, layer_id, kind, srid, geom, z_values, params,
-            geom_lod1, geom_lod2, geom_lod3, bbox, bbox_diag, metadata, version)
+            geom_lod1, geom_lod2, geom_lod3, bbox, bbox_diag, metadata, version, text)
          VALUES ($1, $2, $3, $4,
                  ST_GeomFromEWKB(decode($5, 'hex')),
                  $6, $7,
                  ${lodExpr(8)}, ${lodExpr(9)}, ${lodExpr(10)},
-                 Box2D(ST_GeomFromEWKB(decode($5, 'hex'))), $11, $12, 1)
+                 ${bboxExpr('$5', 14)}, $11, $12, 1, $13)
          RETURNING id::text`,
         [
           projectId,
@@ -431,6 +470,8 @@ export class PostgresStore implements GeometryStore {
           encoded.lod3Hex,
           encoded.bboxDiag,
           el.metadata ?? null,
+          el.kind === 'text' ? (el.text ?? '') : null,
+          ...textBoxParams(el.kind, encoded.bbox),
         ],
       );
       return {
@@ -444,7 +485,7 @@ export class PostgresStore implements GeometryStore {
     // Update: read the previous footprint first so the old tiles are invalidated too, otherwise
     // a moved element leaves a ghost behind in the cache.
     const { rows: prevRows } = await client.query(
-      `SELECT layer_id::text, kind, params, Box2D(geom)::text AS bbox_text,
+      `SELECT layer_id::text, kind, params, text, bbox::text AS bbox_text,
               encode(ST_AsEWKB(geom), 'hex') AS geom_hex, z_values
          FROM elements WHERE id = $1::bigint`,
       [change.id],
@@ -460,6 +501,7 @@ export class PostgresStore implements GeometryStore {
       crs: change.element.crs ?? String(this.#srid),
       coords: change.element.coords ?? decodeCoords(prev.geom_hex as string, prev.z_values as number[] | null),
       params: change.element.params ?? (prev.params as Record<string, number> | null) ?? undefined,
+      text: change.element.text ?? (prev.text as string | null) ?? undefined,
     };
     const encoded = this.#encode(merged);
 
@@ -474,8 +516,8 @@ export class PostgresStore implements GeometryStore {
           geom = ST_GeomFromEWKB(decode($4, 'hex')),
           z_values = $5, params = $6,
           geom_lod1 = ${lodExpr(7)}, geom_lod2 = ${lodExpr(8)}, geom_lod3 = ${lodExpr(9)},
-          bbox = Box2D(ST_GeomFromEWKB(decode($4, 'hex'))), bbox_diag = $10,
-          ${setsMetadata ? 'metadata = $11,' : ''} version = version + 1, updated_at = now()
+          bbox = ${bboxExpr('$4', 12)}, bbox_diag = $10, text = $11,
+          ${setsMetadata ? 'metadata = $16,' : ''} version = version + 1, updated_at = now()
         WHERE id = $1::bigint
         RETURNING version`,
       [
@@ -489,6 +531,8 @@ export class PostgresStore implements GeometryStore {
         encoded.lod2Hex,
         encoded.lod3Hex,
         encoded.bboxDiag,
+        merged.kind === 'text' ? (merged.text ?? '') : null,
+        ...textBoxParams(merged.kind, encoded.bbox),
         ...(setsMetadata ? [change.element.metadata ?? null] : []),
       ],
     );
@@ -514,7 +558,13 @@ export class PostgresStore implements GeometryStore {
     const path = displayCoords(el.kind, el.coords, el.params);
     const geom = toWkbGeometry(el.kind, path, this.#srid);
     const lods = buildLodGeometries(el.kind, path, this.#srid);
-    const bbox = computeBBox(path);
+    // A text's footprint is its box, not its anchor (text spec §2): selection and loading find it
+    // by the area it covers.
+    const anchor = el.coords[0];
+    const bbox =
+      el.kind === 'text' && anchor
+        ? textBBox([anchor[0]!, anchor[1]!], el.text ?? '', textParams(el.params))
+        : computeBBox(path);
     const zValues = path.every((c) => c.length >= 3) ? path.map((c) => c[2]!) : null;
 
     return {
@@ -538,6 +588,20 @@ export class PostgresStore implements GeometryStore {
       [projectId, tiles.map((t) => t.z), tiles.map((t) => t.x), tiles.map((t) => t.y)],
     );
   }
+}
+
+/**
+ * The stored footprint: the geometry's own box, or — for a text, whose geometry is its anchor — the
+ * text box passed in parameters `$first`..`$first+3` (NULL for other kinds).
+ */
+function bboxExpr(geomParam: string, first: number): string {
+  const p = (i: number) => `$${first + i}::float8`;
+  return `CASE WHEN ${p(0)} IS NULL THEN Box2D(ST_GeomFromEWKB(decode(${geomParam}, 'hex')))
+               ELSE ST_MakeBox2D(ST_Point(${p(0)}, ${p(1)}), ST_Point(${p(2)}, ${p(3)})) END`;
+}
+
+function textBoxParams(kind: ElementKind, bbox: BBox): Array<number | null> {
+  return kind === 'text' ? [bbox[0], bbox[1], bbox[2], bbox[3]] : [null, null, null, null];
 }
 
 /** NULL rather than an empty geometry when a LOD level collapses — see buildLodGeometries. */
@@ -573,6 +637,7 @@ function rowToRecord(row: Record<string, unknown>): ElementRecord {
     crs: `EPSG:${row['srid']}`,
     coords,
     params: (row['params'] as Record<string, number> | null) ?? undefined,
+    ...(typeof row['text'] === 'string' ? { text: row['text'] as string } : {}),
     metadata: undefined, // fetched lazily; never on the render path
     version: row['version'] as number,
     bbox,

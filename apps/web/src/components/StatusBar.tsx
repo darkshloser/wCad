@@ -47,8 +47,16 @@ export function StatusBar(props: {
       <span className="spacer" />
       {perf && (
         <>
-          <span className={`perf ${fpsClass}`} title="Budget: 60 fps sustained, never below 30">
-            {perf.fps.toFixed(0)} fps
+          <span
+            className={`perf ${fpsClass}`}
+            title={
+              `Budget: 60 fps sustained, never below 30. Slowest 5 % of frames: ${perf.frameP95Ms.toFixed(0)} ms.\n` +
+              requestLine('Tiles', perf.requests.tile) +
+              '\n' +
+              requestLine('Editable cells', perf.requests.cell)
+            }
+          >
+            {perf.fps.toFixed(0)} fps · frame p95 {perf.frameP95Ms.toFixed(0)} ms
           </span>
           {perf.tileLoadCount > 0 && (
             <span className="perf" title="Budget: under 300 ms on a cache miss">
@@ -107,4 +115,8 @@ export function StatusBar(props: {
       <span className="count">{props.elementCount} elements</span>
     </footer>
   );
+}
+
+function requestLine(label: string, c: { started: number; cancelled: number; cached: number; skipped: number }): string {
+  return `${label}: ${c.started} requested, ${c.cancelled} cancelled, ${c.cached} from a local cache, ${c.skipped} not needed`;
 }

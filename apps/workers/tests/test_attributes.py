@@ -49,8 +49,10 @@ def test_mapped_entities_carry_attributes_and_keep_their_own_keys():
     report = MappingReport()
     mapped = list(map_entities([text, plain], report))
     assert mapped[0].metadata["owner_type"] == "municipal"
-    # The importer's own key wins over a same-named attribute.
-    assert mapped[0].metadata["text"] == "PARCEL 7"
+    # A text's content is not an attribute any more (text spec §2): an attribute that happens to be
+    # called "text" stays the user's own.
+    assert mapped[0].text == "PARCEL 7"
+    assert mapped[0].metadata["text"] == "overridden?"
     assert mapped[1].metadata is None
     assert report.with_attributes == 1 and report.reconciles()
 

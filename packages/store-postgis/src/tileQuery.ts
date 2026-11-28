@@ -23,6 +23,8 @@ import { LOD_COLUMNS, type LodLevel, MVT_EXTENT, minFeatureSize } from '@wcad/ti
 
 /** Kind code of a point (store-contract ELEMENT_KIND_CODE.point); a literal so the planner sees it. */
 const POINT_KIND = 1;
+/** Texts are never in tiles (knowledge/text-spec.md §1): the editable copy draws them. */
+const TEXT_KIND = 7;
 
 export interface TileQueryOptions {
   readonly projectId: string;
@@ -87,6 +89,7 @@ export function buildTileQuery(opts: TileQueryOptions): SqlQuery {
         AND e.layer_id = $9
         AND e.deleted_at IS NULL
         AND e.block_id IS NULL
+        AND e.kind <> ${TEXT_KIND}
         AND e.${column} IS NOT NULL
         AND e.${column} && b.geom
         AND e.bbox_diag >= $10
@@ -120,26 +123,31 @@ export function buildTileQuery(opts: TileQueryOptions): SqlQuery {
     ),
     -- Points have no size (bbox_diag = 0), so the size cull above would drop every one of them
     -- at every zoom. They are drawn at a fixed few pixels whatever the zoom, so they get their own
-    -- branch: all of them while the tile holds no more than the cap, otherwise an even sample —
-    -- ordered by a hash of the id, so a dense area thins out uniformly instead of keeping
-    -- whichever points were imported first.
+    -- branch (performance spec W): one point per 2-pixel cell — more would land on the same dot —
+    -- then, above the cap, an even sample ordered by a hash of the id, so a dense area thins out
+    -- uniformly instead of keeping whichever points were imported first.
     points AS (
-      SELECT
-        e.id::text AS id,
-        e.kind AS kind,
-        e.style_id AS style_id,
-        e.${column} AS raw_geom
-      FROM elements e
-      CROSS JOIN bounds b
-      WHERE e.project_id = $8
-        AND e.layer_id = $9
-        AND e.deleted_at IS NULL
-        AND e.block_id IS NULL
-        AND e.kind = ${POINT_KIND}
-        AND e.${column} IS NOT NULL
-        AND e.${column} && b.geom
-        AND e.bbox_diag < $10
-      ORDER BY hashint8(e.id)
+      SELECT d.id, d.kind, d.style_id, d.raw_geom
+      FROM (
+        SELECT DISTINCT ON (floor(ST_X(e.geom) / $13), floor(ST_Y(e.geom) / $13))
+          e.id::text AS id,
+          e.kind AS kind,
+          e.style_id AS style_id,
+          e.${column} AS raw_geom,
+          hashint8(e.id) AS h
+        FROM elements e
+        CROSS JOIN bounds b
+        WHERE e.project_id = $8
+          AND e.layer_id = $9
+          AND e.deleted_at IS NULL
+          AND e.block_id IS NULL
+          AND e.kind = ${POINT_KIND}
+          AND e.${column} IS NOT NULL
+          AND e.${column} && b.geom
+          AND e.bbox_diag < $10
+        ORDER BY floor(ST_X(e.geom) / $13), floor(ST_Y(e.geom) / $13), hashint8(e.id)
+      ) d
+      ORDER BY d.h
       LIMIT $11
     ),
     combined AS (
@@ -178,6 +186,8 @@ export function buildTileQuery(opts: TileQueryOptions): SqlQuery {
       minFeatureSize(opts.resolution),
       opts.elementCap,
       opts.layerName,
+      // Points closer than this are drawn as one dot (spec W): 2 pixels.
+      opts.resolution * 2,
     ],
   };
 }

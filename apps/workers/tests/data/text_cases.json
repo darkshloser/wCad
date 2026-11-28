@@ -1,0 +1,145 @@
+{
+ "_comment": "Shared by packages/store-contract/test (text.test.ts) and apps/workers/tests/test_text.py (text spec §2): the importer and the browser compute the same text box.",
+ "boxes": [
+  {
+   "anchor": [
+    100,
+    200
+   ],
+   "content": "AB",
+   "params": {
+    "height": 2.5
+   },
+   "expect": [
+    100.0,
+    200.0,
+    103.0,
+    202.5
+   ]
+  },
+  {
+   "anchor": [
+    100,
+    200
+   ],
+   "content": "Manhole",
+   "params": {
+    "height": 2,
+    "halign": 1,
+    "valign": 2
+   },
+   "expect": [
+    95.8,
+    199.0,
+    104.2,
+    201.0
+   ]
+  },
+  {
+   "anchor": [
+    0,
+    0
+   ],
+   "content": "Шахта 12",
+   "params": {
+    "height": 1,
+    "halign": 2,
+    "valign": 3,
+    "widthFactor": 0.8
+   },
+   "expect": [
+    -3.84,
+    -1.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "anchor": [
+    10,
+    10
+   ],
+   "content": "Line one\nLine two longer",
+   "params": {
+    "height": 3,
+    "valign": 3
+   },
+   "expect": [
+    10.0,
+    2.8000000000000007,
+    37.0,
+    10.0
+   ]
+  },
+  {
+   "anchor": [
+    0,
+    0
+   ],
+   "content": "Rotated",
+   "params": {
+    "height": 2,
+    "rotation": 90
+   },
+   "expect": [
+    -2.0,
+    0.0,
+    5.143516556418884e-16,
+    8.4
+   ]
+  },
+  {
+   "anchor": [
+    5,
+    5
+   ],
+   "content": "R45",
+   "params": {
+    "height": 1,
+    "rotation": 45,
+    "halign": 1,
+    "valign": 1
+   },
+   "expect": [
+    3.65649711574556,
+    4.363603896932108,
+    5.636396103067892,
+    6.34350288425444
+   ]
+  },
+  {
+   "anchor": [
+    0,
+    0
+   ],
+   "content": "",
+   "params": {
+    "height": 1
+   },
+   "expect": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ]
+  },
+  {
+   "anchor": [
+    0,
+    0
+   ],
+   "content": "bad params",
+   "params": {
+    "height": -3,
+    "halign": 7,
+    "widthFactor": 0
+   },
+   "expect": [
+    0.0,
+    0.0,
+    6.0,
+    1.0
+   ]
+  }
+ ]
+}

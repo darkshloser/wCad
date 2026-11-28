@@ -5,6 +5,7 @@
 // Proprietary and confidential. Unauthorized copying, use, modification or distribution
 // is prohibited. See the LICENSE file at the root of this repository.
 
+import { forgetLocalCells } from '../auth/cellStore.ts';
 import { type FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { defaultRegistry } from '@wcad/geo-core';
 import { ROLE_LABEL } from '@wcad/access/permissions';
@@ -86,7 +87,7 @@ export function AppShell(props: { session: AuthSession }) {
 
   if (projectId && !error) return <div className="lp-loading">Opening project…</div>;
 
-  return <ProjectPicker api={api} me={me} error={error} onOpen={(id) => (setError(null), choose(id))} onSignOut={() => props.session.logout()} />;
+  return <ProjectPicker api={api} me={me} error={error} onOpen={(id) => (setError(null), choose(id))} onSignOut={() => void forgetLocalCells(me.id).finally(() => props.session.logout())} />;
 }
 
 function ProjectPicker(props: { api: Api; me: Me; error: string | null; onOpen: (id: string) => void; onSignOut: () => void }) {

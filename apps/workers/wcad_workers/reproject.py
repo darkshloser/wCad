@@ -97,7 +97,26 @@ class Reprojector:
                 "yscale": float(metadata.get("yscale", 1.0)) * scale,
                 "rotation": float(metadata.get("rotation", 0.0)) + math.degrees(rotation),
             }
-        return MappedEntity(m.kind, m.layer, coords, params=m.params, z_values=m.z_values, metadata=metadata)
+        params = m.params
+        if m.kind == "text" and params:
+            # Text spec §3: the anchor moves; the height follows the local scale and the rotation
+            # the local grid convergence, as for an arc.
+            _, scale, rotation = self.local_frame(m.coords[0][0], m.coords[0][1], max(float(params.get("height", 1.0)), 1e-6))
+            params = {
+                **params,
+                "height": float(params.get("height", 1.0)) * scale,
+                "rotation": float(params.get("rotation", 0.0)) + math.degrees(rotation),
+            }
+        return MappedEntity(
+            m.kind,
+            m.layer,
+            coords,
+            params=params,
+            z_values=m.z_values,
+            metadata=metadata,
+            text=m.text,
+            formatting_dropped=m.formatting_dropped,
+        )
 
     def _curve(self, m: MappedEntity) -> MappedEntity:
         p = m.params or {}

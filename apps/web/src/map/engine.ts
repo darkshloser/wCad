@@ -13,10 +13,12 @@ import { DoubleClickZoom, DragPan, Draw } from 'ol/interaction';
 import Interaction from 'ol/interaction/Interaction';
 import PointerInteraction from 'ol/interaction/Pointer';
 import { Vector as VectorLayer } from 'ol/layer';
+import WebGLVectorLayer from 'ol/layer/WebGLVector';
+import { fromCircle } from 'ol/geom/Polygon';
 import TileLayer from 'ol/layer/Tile';
 import { Vector as VectorSource } from 'ol/source';
 import OSM from 'ol/source/OSM';
-import { Circle as CircleStyle, Fill, RegularShape, Stroke, Style } from 'ol/style';
+import { Circle as CircleStyle, Fill, RegularShape, Stroke, Style, Text as TextStyle } from 'ol/style';
 import { get as getProjection } from 'ol/proj';
 import { register } from 'ol/proj/proj4';
 import proj4 from 'proj4';
@@ -30,10 +32,33 @@ import {
   tessellate,
 } from '@wcad/geo-core';
 import type { BBox } from '@wcad/geo-core';
-import { type Change, type ElementRecord, type GeometryStore, WORKING_SET_LIMIT } from '@wcad/store-contract';
-import { type Coverage, type LoadStats, intersects, isWorkingSetSource, nextLoad } from './workingSetPlan.ts';
-import { type TileScheme, createTileScheme } from '@wcad/tiling';
-import { createBackdropLayer } from './backdrop.ts';
+import { type Change, type ElementRecord, type GeometryStore, WORKING_SET_LIMIT, textBBox, textCorners, textParams } from '@wcad/store-contract';
+import {
+  type Coverage,
+  type LoadStats,
+  StaleProjectError,
+  type WorkingSetResult,
+  type WorkingSetSource,
+  intersects,
+  isWorkingSetSource,
+  nextLoad,
+} from './workingSetPlan.ts';
+import { type TileCoord, type TileScheme, cellLod, cellZoomForResolution, createTileScheme, tileBBox } from '@wcad/tiling';
+import { type BackdropLayer, createBackdropLayer } from './backdrop.ts';
+import {
+  type HeldCell,
+  cellKeyOf,
+  cellsToDrop,
+  coveringCell,
+  heldArea,
+  missing,
+  planCells,
+  tileDrawnByCells,
+  tileMaskKey,
+} from './cellPlan.ts';
+import { SettledLoader } from './loadRules.ts';
+import { circleSegments, pickNearest } from './hitTest.ts';
+import { olTextPlacement, textFont, textVisible } from './textRules.ts';
 import { PerfMonitor, type PerfSnapshot } from './instrumentation.ts';
 import {
   type Extent,
@@ -87,6 +112,8 @@ export interface EngineEvents {
    * for empty space. Null asks the shell to close any open menu.
    */
   onContextMenu(payload: ContextMenuRequest | null): void;
+  /** The Text tool's click (text spec §5): the shell asks for the content at this point. */
+  onTextPlace?(at: readonly [number, number], pixel: readonly [number, number]): void;
   /** The set of selected objects changed. */
   onSelectionChanged(elementIds: readonly string[]): void;
   /** Objects were deleted, so any panel showing them should close. */
@@ -104,6 +131,8 @@ export interface EngineEvents {
   onZoomToData?(): void;
   /** The view settled after a pan or zoom (to remember it per project). */
   onViewChanged?(view: ViewState): void;
+  /** WebGL drew nothing and the editable copy fell back to the 2D canvas (performance spec Y). */
+  onGraphicsFallback?(): void;
   /** Snapping on/off and the status-bar text (snapping spec §5, §8). */
   onSnapState(state: SnapState): void;
 }
@@ -115,6 +144,8 @@ export interface EngineOptions {
   readonly tileEpoch?: string;
   /** Where to start (a map rebuilt after an import keeps the user's view). */
   readonly view?: ViewState;
+  /** Draw the editable copy with the graphics card (performance spec Y); falls back when WebGL fails. */
+  readonly webgl?: boolean;
 }
 
 export interface ViewState {
@@ -150,6 +181,29 @@ const WORKING_STYLE = new Style({
   fill: new Fill({ color: 'rgba(43, 108, 176, 0.12)' }),
   image: new CircleStyle({ radius: 4, fill: new Fill({ color: '#2b6cb0' }) }),
 });
+
+/** How long WebGL may draw nothing for objects in view before falling back to the canvas. */
+const WEBGL_CHECK_MS = 4000;
+
+/** Whether a WebGL frame drew anything: a sparse sample of the frame buffer's alpha. */
+function anyPixelDrawn(gl: WebGLRenderingContext): boolean {
+  const w = gl.drawingBufferWidth;
+  const h = gl.drawingBufferHeight;
+  if (w === 0 || h === 0) return false;
+  const px = new Uint8Array(w * h * 4);
+  gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  for (let i = 3; i < px.length; i += 16) if (px[i]! > 0) return true;
+  return false;
+}
+
+/** WORKING_STYLE for the WebGL renderer (flat style; spec Y). */
+const WORKING_FLAT_STYLE = {
+  'stroke-color': '#2b6cb0',
+  'stroke-width': 2,
+  'fill-color': 'rgba(43, 108, 176, 0.12)',
+  'circle-radius': 4,
+  'circle-fill-color': '#2b6cb0',
+} as const;
 
 const HOVER_STYLE = new Style({
   stroke: new Stroke({ color: '#3b82f6', width: 3 }),
@@ -244,7 +298,14 @@ interface SelectGesture {
 export class CadEngine {
   #map: OlMap;
   #workingSource = new VectorSource<Feature>();
-  #workingLayer: VectorLayer<VectorSource<Feature>>;
+  #workingLayer: VectorLayer<VectorSource<Feature>> | WebGLVectorLayer<VectorSource<Feature>>;
+  /** Drawing the editable copy with WebGL (spec Y). Highlights then go on a canvas overlay. */
+  #webgl = false;
+  readonly #highlightSource = new VectorSource<Feature>();
+  /** Texts (text spec §4): their own canvas layer, above the rest, also when WebGL draws the rest. */
+  readonly #textSource = new VectorSource<Feature>();
+  #textLayer: VectorLayer<VectorSource<Feature>>;
+  #highlightLayer: VectorLayer<VectorSource<Feature>>;
   #sketchSource = new VectorSource<Feature>();
   #snapIndicatorSource = new VectorSource<Feature>();
   #draw: Draw | null = null;
@@ -287,6 +348,14 @@ export class CadEngine {
   readonly #records = new Map<string, ElementRecord>();
   #loadSeq = 0;
   #lastLoad: LoadStats | null = null;
+  /** Cells of the editable copy (performance spec S), by "z/x/y". */
+  readonly #cells = new Map<string, HeldCell>();
+  /** Objects held in simplified geometry (spec U): exact geometry is fetched before use. */
+  readonly #approx = new Set<string>();
+  #tileEpoch: string | null = null;
+  #backdropLayer: BackdropLayer | null = null;
+  /** Loads after the view has been still for 0.5 s; cancels a load when it moves again (spec R). */
+  readonly #loader = new SettledLoader((signal) => this.#syncViewport(signal));
   /** The project's edit counter as far as this client has applied changes (spec O); null = unknown. */
   #editSeq: string | null = null;
   #changeTimer: number | null = null;
@@ -314,13 +383,18 @@ export class CadEngine {
     this.#crsCode = crsCode;
     this.#events = events;
     this.#editSeq = options.editSeq ?? null;
+    this.#tileEpoch = options.tileEpoch ?? null;
     registerProjections();
 
     this.#basemap = new TileLayer({ source: new OSM(), visible: false, opacity: 0.6 });
 
     // Style is a function of the selection, not baked into features: the working set is rebuilt
     // from the store on every pan, and a highlight stored on a feature would vanish with it.
-    this.#workingLayer = new VectorLayer({ source: this.#workingSource, style: this.#styleFor });
+    this.#webgl = options.webgl === true;
+    this.#workingLayer = this.#createWorkingLayer();
+    // Selected, hovered and menu-target objects, drawn on top when WebGL draws the rest (spec Y).
+    this.#highlightLayer = new VectorLayer({ source: this.#highlightSource, style: this.#styleFor });
+    this.#textLayer = new VectorLayer({ source: this.#textSource, style: this.#textStyle, declutter: false });
     const sketchLayer = new VectorLayer({
       source: this.#sketchSource,
       style: (feature) => this.#sketchStyles.forRole(feature, this.#sketchContext()),
@@ -342,8 +416,7 @@ export class CadEngine {
       this.#scheme = createTileScheme(this.#crsCode, backdrop.projectExtent as [number, number, number, number], {
         maxZoom: 24,
       });
-      layers.push(
-        createBackdropLayer({
+      this.#backdropLayer = createBackdropLayer({
           scheme: this.#scheme,
           projectId: this.#projectId,
           tileServiceUrl: backdrop.tileServiceUrl,
@@ -357,14 +430,19 @@ export class CadEngine {
             const tile = /\/(\d+\/\d+\/\d+)\.mvt/.exec(e.url)?.[1] ?? e.url;
             this.#perf.recordTileError(`${e.status || 'no response'} on tile ${tile}: ${e.message}`);
           },
-        }),
-      );
+          onTileRequest: (outcome) => this.#perf.countRequest('tile', outcome),
+          // Tiles the editable cells already draw are not requested (spec T).
+          drawnByCells: (z, x, y) => this.#coverage.kind === 'loaded' && tileDrawnByCells(this.#cells, { z, x, y }),
+        });
+      layers.push(this.#backdropLayer);
     }
 
     this.#workingLayer.setZIndex(WORKING_Z);
+    this.#highlightLayer.setZIndex(WORKING_Z + 1);
+    this.#textLayer.setZIndex(WORKING_Z + 2);
     sketchLayer.setZIndex(25);
     snapLayer.setZIndex(30);
-    layers.push(this.#workingLayer, sketchLayer, snapLayer);
+    layers.push(this.#workingLayer as never, this.#highlightLayer, this.#textLayer, sketchLayer, snapLayer);
 
     this.#map = new OlMap({
       target,
@@ -411,8 +489,10 @@ export class CadEngine {
 
     this.#map.on('pointermove', this.#onPointerMove);
     this.#map.on('click', this.#onClick);
+    // Spec R: nothing loads while the view moves; 0.5 s after it stops, the editable copy loads.
+    this.#map.on('movestart', () => this.#loader.moved());
     this.#map.on('moveend', () => {
-      void this.#syncViewport();
+      this.#loader.settled();
       const v = this.viewState();
       if (v) this.#events.onViewChanged?.(v);
     });
@@ -426,7 +506,7 @@ export class CadEngine {
 
     this.setTool(DEFAULT_TOOL);
     this.#emitSnapState();
-    void this.#syncViewport();
+    void this.#loader.now();
     this.#startChangePolling();
   }
 
@@ -508,7 +588,7 @@ export class CadEngine {
     this.#events.onStatus(TOOL_GUIDE[tool]);
 
     // Line and Arc place their points from map clicks themselves; the rest use OpenLayers' Draw.
-    if (!drawing || tool === 'arc3' || tool === 'line') return;
+    if (!drawing || tool === 'arc3' || tool === 'line' || tool === 'text') return;
 
     const type = { point: 'Point', polyline: 'LineString', polygon: 'Polygon', circle: 'Circle' }[
       tool as 'point' | 'polyline' | 'polygon' | 'circle'
@@ -558,7 +638,7 @@ export class CadEngine {
   setMenuTarget(id: string | null): void {
     if (id === this.#menuTargetId) return;
     this.#menuTargetId = id;
-    this.#workingLayer.changed();
+    this.#restyle();
   }
 
   /** Restyles drawing in progress for the drawing-area background (drawing-style spec §2). */
@@ -626,6 +706,10 @@ export class CadEngine {
       this.#onLinePoint([point[0], point[1]]);
       return;
     }
+    if (this.#tool === 'text') {
+      this.#placeText([point[0], point[1]]);
+      return;
+    }
     if (this.#draw) {
       this.#draw.appendCoordinates([[point[0], point[1]]]);
       this.#events.onStatus(`Appended ${point[0].toFixed(3)}, ${point[1].toFixed(3)}`);
@@ -667,6 +751,7 @@ export class CadEngine {
     this.#perf.stop();
     if (this.#changeTimer !== null) window.clearInterval(this.#changeTimer);
     this.#loadSeq++;
+    this.#loader.dispose();
     document.removeEventListener('keydown', this.#onKeyDown);
     document.removeEventListener('keyup', this.#onKeyUp);
     window.removeEventListener('blur', this.#onWindowBlur);
@@ -690,8 +775,10 @@ export class CadEngine {
   #setSelection(next: Set<string>): void {
     if (sameSelection(next, this.#selectedIds)) return;
     this.#selectedIds = next;
-    this.#workingLayer.changed();
+    this.#restyle();
     this.#events.onSelectionChanged([...next]);
+    // A selected object is about to be used: make sure its geometry is exact (spec U).
+    void this.#ensureExact([...next]);
     if (this.#tool === 'select') this.#events.onStatus(this.#selectionStatus());
   }
 
@@ -700,9 +787,7 @@ export class CadEngine {
     if (n === 0) return TOOL_GUIDE.select;
     if (n === 1) {
       const [id] = this.#selectedIds;
-      const kind = this.#workingSource.getFeatures().find((f) => f.get('elementId') === id)?.get('kind') as
-        | ElementKind
-        | undefined;
+      const kind = this.#records.get(id!)?.kind;
       return `${describeKind(kind)} selected (read-only). Esc to clear.`;
     }
     return `${n} objects selected (read-only). Esc to clear.`;
@@ -711,7 +796,7 @@ export class CadEngine {
   #setHover(id: string | null): void {
     if (id === this.#hoverId) return;
     this.#hoverId = id;
-    this.#workingLayer.changed();
+    this.#restyle();
     if (this.#tool === 'select') this.#setCursor(id ? 'pointer' : 'default');
   }
 
@@ -723,14 +808,132 @@ export class CadEngine {
    * 16 ms budget at any drawing size.
    */
   #hitAt(pixel: number[]): string | null {
-    return (
-      this.#perf.measureHitTest(() =>
-        this.#map.forEachFeatureAtPixel(pixel, (f) => (f.get('elementId') as string | undefined) || undefined, {
-          hitTolerance: 6,
-          layerFilter: (layer) => layer === this.#workingLayer,
-        }),
-      ) ?? null
-    );
+    // From geometry and the source's spatial index (spec Y): the same answer whichever renderer
+    // draws the editable copy, and no read-back from the graphics card.
+    return this.#perf.measureHitTest(() => {
+      const at = this.#map.getCoordinateFromPixel(pixel);
+      if (!at) return null;
+      const t = 6 * (this.#map.getView().getResolution() ?? 1);
+      const box: [number, number, number, number] = [at[0]! - t, at[1]! - t, at[0]! + t, at[1]! + t];
+      const candidates = [...this.#workingSource.getFeaturesInExtent(box), ...this.#textSource.getFeaturesInExtent(box)];
+      const hit = pickNearest(candidates, [at[0]!, at[1]!], t);
+      return (hit?.get('elementId') as string | undefined) ?? null;
+    });
+  }
+
+  // ---------------------------------------------------------------------------- graphics (spec Y)
+
+  /** WebGL when asked and it works; otherwise the 2D canvas. */
+  #createWorkingLayer(): VectorLayer<VectorSource<Feature>> | WebGLVectorLayer<VectorSource<Feature>> {
+    if (this.#webgl) {
+      try {
+        const layer = new WebGLVectorLayer({
+          source: this.#workingSource,
+          style: WORKING_FLAT_STYLE,
+          // Hit testing is done from geometry (#hitAt), never read back from the GPU.
+          disableHitDetection: true,
+        });
+        this.#watchWebGL(layer);
+        return layer;
+      } catch (err) {
+        console.warn('[wcad] WebGL drawing unavailable, using the 2D canvas:', err);
+        this.#webgl = false;
+      }
+    }
+    return new VectorLayer({ source: this.#workingSource, style: this.#styleFor });
+  }
+
+  /**
+   * WebGL can fail silently — a browser policy that blocks OpenLayers' helper worker leaves the
+   * layer drawing nothing, with no error. So the first frames are checked: if objects are in view
+   * but no pixel was drawn within a few seconds, the editable copy switches to the 2D canvas.
+   */
+  #watchWebGL(layer: WebGLVectorLayer<VectorSource<Feature>>): void {
+    let drawn = false;
+    let firstWithObjects = 0;
+    const onRender = (ev: { context?: unknown }) => {
+      if (drawn || this.#workingLayer !== layer) return;
+      const view = this.#viewExtent();
+      if (this.#workingSource.getFeaturesInExtent([...view]).length === 0) return;
+      const gl = ev.context as WebGLRenderingContext | undefined;
+      if (!gl || typeof gl.readPixels !== 'function') return;
+      if (anyPixelDrawn(gl)) {
+        drawn = true;
+        layer.un('postrender', onRender as never);
+        return;
+      }
+      firstWithObjects ||= performance.now();
+      if (performance.now() - firstWithObjects > WEBGL_CHECK_MS) {
+        layer.un('postrender', onRender as never);
+        console.warn('[wcad] WebGL drew nothing for objects in view; switching to the 2D canvas.');
+        this.setWebGL(false);
+        this.#events.onGraphicsFallback?.();
+        this.#events.onStatus('Graphics card drawing did not work in this browser; using standard drawing.');
+      }
+    };
+    layer.on('postrender', onRender as never);
+    // OpenLayers draws only when something changes: make sure the check gets its frames.
+    const poke = window.setInterval(() => {
+      if (drawn || this.#workingLayer !== layer) window.clearInterval(poke);
+      else this.#map.render();
+    }, 500);
+  }
+
+  /** Switches the editable copy between WebGL and the 2D canvas, keeping everything loaded. */
+  setWebGL(on: boolean): void {
+    if (on === this.#webgl) return;
+    const old = this.#workingLayer;
+    this.#webgl = on;
+    this.#workingLayer = this.#createWorkingLayer();
+    this.#workingLayer.setZIndex(WORKING_Z);
+    this.#map.removeLayer(old as never);
+    this.#map.addLayer(this.#workingLayer as never);
+    old.dispose();
+    this.#rebuildFeatures();
+    this.#restyle();
+  }
+
+  get usesWebGL(): boolean {
+    return this.#webgl;
+  }
+
+  /** Selection and hover look: restyle the canvas layer, or redraw the overlay over WebGL. */
+  #restyle(): void {
+    this.#textLayer.changed();
+    if (!this.#webgl) {
+      this.#highlightSource.clear();
+      this.#workingLayer.changed();
+      return;
+    }
+    const ids = new Set(this.#selectedIds);
+    if (this.#hoverId) ids.add(this.#hoverId);
+    if (this.#menuTargetId) ids.add(this.#menuTargetId);
+    const tolerance = this.#displayTolerance();
+    const features: Feature[] = [];
+    for (const id of ids) {
+      const rec = this.#records.get(id);
+      // Texts show their own highlight (#textStyle).
+      const f = rec && rec.kind !== 'text' ? toFeature(rec, tolerance, false) : null;
+      if (f) features.push(f);
+    }
+    this.#highlightSource.clear();
+    this.#highlightSource.addFeatures(features);
+  }
+
+  /** Features again from the records, for the current renderer (circles are rings under WebGL). */
+  #rebuildFeatures(): void {
+    const tolerance = this.#displayTolerance();
+    const features: Feature[] = [];
+    for (const rec of this.#records.values()) {
+      if (rec.kind === 'text') continue; // the text layer does not depend on the renderer
+      const f = toFeature(rec, tolerance, this.#webgl);
+      if (f) {
+        f.setId(rec.id);
+        features.push(f);
+      }
+    }
+    this.#workingSource.clear();
+    this.#workingSource.addFeatures(features);
   }
 
   /** Ids of working-set objects selected by a rectangle in map coordinates (spec §3.2). */
@@ -739,7 +942,7 @@ export class CadEngine {
     const extent: [number, number, number, number] = [rect[0], rect[1], rect[2], rect[3]];
     if (mode === 'window') {
       // Fully inside: the object's whole extent lies within the rectangle.
-      for (const f of this.#workingSource.getFeaturesInExtent(extent)) {
+      for (const f of [...this.#workingSource.getFeaturesInExtent(extent), ...this.#textSource.getFeaturesInExtent(extent)]) {
         const geom = f.getGeometry();
         const id = f.get('elementId') as string | undefined;
         if (geom && id && extentContains(rect, geom.getExtent() as unknown as Extent)) ids.push(id);
@@ -747,10 +950,12 @@ export class CadEngine {
     } else {
       // Touching: exact geometry-against-rectangle intersection, not just overlapping extents —
       // otherwise a long diagonal line would be "touched" by a box nowhere near it.
-      this.#workingSource.forEachFeatureIntersectingExtent(extent, (f) => {
+      const touched = (f: Feature) => {
         const id = f.get('elementId') as string | undefined;
         if (id) ids.push(id);
-      });
+      };
+      this.#workingSource.forEachFeatureIntersectingExtent(extent, touched);
+      this.#textSource.forEachFeatureIntersectingExtent(extent, touched);
     }
     return ids;
   }
@@ -844,14 +1049,106 @@ export class CadEngine {
 
   /** Map clicks matter to Arc and Line; Select uses its own gesture, Pan ignores clicks. */
   #onClick = (evt: MapBrowserEvent): void => {
-    if (this.#tool !== 'arc3' && this.#tool !== 'line') return;
+    if (this.#tool !== 'arc3' && this.#tool !== 'line' && this.#tool !== 'text') return;
     const button = (evt.originalEvent as MouseEvent | undefined)?.button ?? 0;
     if (button !== 0) return;
     // Runs before the snapping interaction (see #onPointerMove), so snap explicitly.
     const target = this.#resolveSnap(evt.pixel, altKeyOf(evt));
     const c = target ? [target.x, target.y] : evt.coordinate;
     if (this.#tool === 'arc3') this.#onArcPoint([c[0]!, c[1]!, 0]);
+    else if (this.#tool === 'text') this.#placeText([c[0]!, c[1]!]);
     else this.#onLinePoint([c[0]!, c[1]!]);
+  };
+
+  // ---------------------------------------------------------------------------- texts (text spec)
+
+  /** The Text tool's anchor: the shell asks for the content there. */
+  #placeText(at: [number, number]): void {
+    const px = this.#map.getPixelFromCoordinate(at);
+    this.#events.onTextPlace?.(at, [px?.[0] ?? 0, px?.[1] ?? 0]);
+  }
+
+  /** Saves a new single-line text at `at` (spec §5). Resolves with an error message, or null. */
+  async createText(at: readonly [number, number], content: string, height: number, rotation: number): Promise<string | null> {
+    if (this.#readOnly) return 'Your role in this project is read-only.';
+    const change: Change & { op: 'create' } = {
+      op: 'create',
+      element: {
+        projectId: this.#projectId,
+        layerId: 'default',
+        kind: 'text',
+        crs: this.#crsCode,
+        coords: [[at[0], at[1], 0]],
+        params: { height, rotation, widthFactor: 1, halign: 0, valign: 0 },
+        text: content,
+      },
+    };
+    try {
+      const res = await this.#store.commit(this.#projectId, [change]);
+      if (!res.ok || !res.ids[0]) return 'The text was not saved.';
+      this.#applyOwnCommit([this.#localRecord(res.ids[0], res.versions[0] ?? 1, change)], [], res.seq, 1);
+      this.#events.onStatus(`Text created. ${TOOL_GUIDE.text}`);
+      return null;
+    } catch (err) {
+      return (err as Error).message;
+    }
+  }
+
+  /** Saves a text's new content and parameters from Properties (spec §5), with the version check. */
+  async updateText(id: string, content: string, params: Record<string, number>): Promise<string | null> {
+    if (this.#readOnly) return 'Your role in this project is read-only.';
+    const rec = this.#records.get(id) ?? (await this.#store.getExact([id]))[0];
+    if (!rec) return 'The text no longer exists.';
+    try {
+      const res = await this.#store.commit(this.#projectId, [{ op: 'update', id, baseVersion: rec.version, element: { text: content, params } }]);
+      if (!res.ok) return 'Not saved: the text was changed by someone else. Reopen it.';
+      const [fresh] = await this.#store.getExact([id]);
+      if (fresh) {
+        this.#addWorking([fresh]);
+        this.#afterWorkingChange();
+      }
+      return null;
+    } catch (err) {
+      return (err as Error).message;
+    }
+  }
+
+  /**
+   * A text's look at this zoom (spec §4): drawn at its anchor in drawing units, hidden below
+   * 4 pixels; a selected or hovered text also shows its box.
+   */
+  #textStyle = (feature: FeatureLike, resolution: number): Style[] | undefined => {
+    const id = feature.get('elementId') as string | undefined;
+    const rec = id ? this.#records.get(id) : undefined;
+    if (!rec || rec.kind !== 'text') return undefined;
+    const p = textParams(rec.params);
+    const selected = this.#selectedIds.has(rec.id);
+    const hover = rec.id === this.#hoverId || rec.id === this.#menuTargetId;
+    const color = selected ? SELECT_COLOR : hover ? '#3b82f6' : '#2b6cb0';
+    const styles: Style[] = [];
+    if (selected || hover) {
+      styles.push(new Style({ stroke: new Stroke({ color, width: selected ? 2 : 1, lineDash: [4, 3] }) }));
+    }
+    if (textVisible(p.height, resolution)) {
+      const place = olTextPlacement(p);
+      styles.push(
+        new Style({
+          geometry: feature.get('anchor') as Point,
+          text: new TextStyle({
+            text: rec.text ?? '',
+            font: textFont(p.height, resolution),
+            textAlign: place.textAlign,
+            textBaseline: place.textBaseline,
+            rotation: place.rotation,
+            scale: place.scale,
+            rotateWithView: true,
+            overflow: true,
+            fill: new Fill({ color }),
+          }),
+        }),
+      );
+    }
+    return styles;
   };
 
   // ---------------------------------------------------------------------------- snapping
@@ -982,13 +1279,21 @@ export class CadEngine {
       ++this.#snapFetchSeq;
       this.#snapFetching = false;
       const geoms: SnapGeom[] = [];
+      const approx: string[] = [];
       if (this.#coverage.kind === 'loaded') {
         for (const f of this.#workingSource.getFeaturesInExtent(window)) {
-          const rec = this.#records.get(f.get('elementId') as string);
+          const id = f.get('elementId') as string;
+          // Never snap to simplified geometry (spec U): fetch the exact one, then snap.
+          if (this.#approx.has(id)) {
+            approx.push(id);
+            continue;
+          }
+          const rec = this.#records.get(id);
           const g = rec ? snapGeomFrom(rec) : null;
           if (g) geoms.push(g);
         }
       }
+      if (approx.length > 0) void this.#ensureExact(approx).then((n) => n > 0 && this.#invalidateSnapCache());
       this.#snapCache = { window, geoms };
       this.#refreshSnapAtCursor();
       return;
@@ -1411,7 +1716,8 @@ export class CadEngine {
   /** Forgets what is loaded and loads the view again (after a conflict, or on request). */
   async #reloadViewport(): Promise<void> {
     this.#coverage = { kind: 'none' };
-    await this.#syncViewport();
+    this.#cells.clear();
+    await this.#loader.now();
   }
 
   /**
@@ -1420,9 +1726,13 @@ export class CadEngine {
    * area with more than WORKING_SET_LIMIT objects leaves the map on tiles only. It never touches
    * the selection: selection is held by id, so highlights survive pans and zooms (selection §6).
    */
-  async #syncViewport(): Promise<void> {
+  async #syncViewport(signal?: AbortSignal): Promise<void> {
     const view = this.#viewExtent();
     const store = this.#store;
+    if (isWorkingSetSource(store) && store.cell && this.#scheme && this.#editSeq !== null && this.#tileEpoch !== null) {
+      await this.#syncCells(store, this.#scheme, signal);
+      return;
+    }
     if (!isWorkingSetSource(store)) {
       // Stores without a working-set endpoint (the in-memory store): the whole view each time.
       const records = await store.queryBBox(this.#projectId, view);
@@ -1479,34 +1789,206 @@ export class CadEngine {
 
   #replaceWorking(records: readonly ElementRecord[]): void {
     this.#workingSource.clear();
+    this.#textSource.clear();
     this.#records.clear();
+    this.#approx.clear();
     this.#addWorking(records);
   }
 
-  /** Adds or replaces records (by id) in the working copy. */
-  #addWorking(records: readonly ElementRecord[]): void {
+  /**
+   * Adds or replaces records (by id) in the working copy. `approx`: simplified geometry from a
+   * zoomed-out cell (spec U) — it never replaces an exact copy of the same version.
+   */
+  #addWorking(records: readonly ElementRecord[], approx = false): void {
     const tolerance = this.#displayTolerance();
     this.#toleranceAtLoad = tolerance;
     const features: Feature[] = [];
+    const texts: Feature[] = [];
     for (const rec of records) {
-      const old = this.#workingSource.getFeatureById(rec.id);
-      if (old) this.#workingSource.removeFeature(old as Feature);
-      const feature = toFeature(rec, tolerance);
+      const held = this.#records.get(rec.id);
+      const simplified = approx && (rec.kind === 'polyline' || rec.kind === 'polygon') && rec.coords.length > 2;
+      if (simplified && held && !this.#approx.has(rec.id) && held.version >= rec.version) continue;
+      if (simplified) this.#approx.add(rec.id);
+      else this.#approx.delete(rec.id);
+      const old = this.#workingSource.getFeatureById(rec.id) ?? this.#textSource.getFeatureById(rec.id);
+      if (old) (this.#textSource.hasFeature(old as Feature) ? this.#textSource : this.#workingSource).removeFeature(old as Feature);
+      const feature = toFeature(rec, tolerance, this.#webgl);
       if (!feature) continue;
       feature.setId(rec.id);
       this.#records.set(rec.id, rec);
-      features.push(feature);
+      (rec.kind === 'text' ? texts : features).push(feature);
     }
     // One batched add: OpenLayers rebuilds its spatial index once instead of per feature.
     this.#workingSource.addFeatures(features);
+    this.#textSource.addFeatures(texts);
   }
 
   #removeWorking(ids: Iterable<string>): void {
     for (const id of ids) {
       const f = this.#workingSource.getFeatureById(id);
       if (f) this.#workingSource.removeFeature(f as Feature);
+      const t = this.#textSource.getFeatureById(id);
+      if (t) this.#textSource.removeFeature(t as Feature);
       this.#records.delete(id);
+      this.#approx.delete(id);
     }
+  }
+
+  // ---------------------------------------------------------------------------- cells (spec S–U)
+
+  /**
+   * Keeps the editable copy covering the view with cells: the view's cells first (nearest the
+   * centre), then the ring while the budget allows. Cells already held — or answered by a coarser
+   * held cell — cost nothing; cells no longer needed are let go.
+   */
+  async #syncCells(store: WorkingSetSource, scheme: TileScheme, signal?: AbortSignal): Promise<void> {
+    const t0 = performance.now();
+    const view = this.#viewExtent();
+    const res = this.#map.getView().getResolution() ?? 1;
+    const z = cellZoomForResolution(scheme, res);
+    const plan = planCells(scheme, z, view);
+    const lod = cellLod(scheme, z);
+    const stats = { bytes: 0, objects: 0, serverMs: 0, dbMs: 0, decodeMs: 0, fetched: 0 };
+    try {
+      this.#dropCells(scheme, cellsToDrop(scheme, this.#cells, plan.keep));
+      if (!(await this.#fetchCells(store, missing(this.#cells, plan.view), lod, stats, signal))) return;
+
+      // The view's own cells hold too many objects: tiles only, as before cells (spec S).
+      const viewCells = plan.view.map((c) => coveringCell(this.#cells, c));
+      if (viewCells.some((h) => h === null || h.tooMany) || this.#countTouching(view) > WORKING_SET_LIMIT) {
+        for (const [key, h] of this.#cells) if (!h.tooMany) this.#cells.delete(key);
+        this.#replaceWorking([]);
+        this.#coverage = { kind: 'too-many', area: view };
+        this.#afterCells();
+        this.#events.onStatus(`Zoom in to select, snap or edit (more than ${WORKING_SET_LIMIT.toLocaleString('en')} objects in view).`);
+        return;
+      }
+
+      // The ring, nearest first, while the editable copy stays within its budget.
+      for (const c of missing(this.#cells, plan.ring)) {
+        if (this.#records.size >= WORKING_SET_LIMIT) break;
+        if (!(await this.#fetchCells(store, [c], lod, stats, signal))) return;
+        if (this.#records.size > WORKING_SET_LIMIT) {
+          this.#dropCells(scheme, [cellKeyOf(c)]);
+          break;
+        }
+      }
+
+      const wasTooMany = this.#coverage.kind === 'too-many';
+      const area = heldArea(scheme, this.#cells);
+      this.#coverage = area ? { kind: 'loaded', area } : { kind: 'none' };
+      this.#afterCells();
+      if (wasTooMany) this.#events.onStatus(TOOL_GUIDE[this.#tool]);
+      if (stats.fetched === 0) this.#retessellateIfZoomed();
+      else {
+        this.#lastLoad = {
+          totalMs: performance.now() - t0,
+          serverMs: stats.serverMs,
+          dbMs: stats.dbMs,
+          decodeMs: stats.decodeMs,
+          bytes: stats.bytes,
+          objects: stats.objects,
+        };
+      }
+    } catch (err) {
+      if (err instanceof StaleProjectError) {
+        // An import or undo changed the project: the shell re-reads it and rebuilds the map.
+        this.#events.onRemoteReload?.();
+        return;
+      }
+      if (!signal?.aborted) this.#events.onStatus(`Could not load objects: ${(err as Error).message}`);
+    }
+  }
+
+  /**
+   * Fetches cells, four at a time, and adds them. False when the view moved on (aborted): what
+   * arrived before that is kept.
+   */
+  async #fetchCells(
+    store: WorkingSetSource,
+    cells: readonly TileCoord[],
+    lod: number,
+    stats: { bytes: number; objects: number; serverMs: number; dbMs: number; decodeMs: number; fetched: number },
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const v = this.#editSeq!;
+    const e = this.#tileEpoch!;
+    for (let i = 0; i < cells.length; i += 4) {
+      const batch = cells.slice(i, i + 4);
+      for (const _ of batch) this.#perf.countRequest('cell', 'started');
+      const results = await Promise.all(
+        batch.map((c) => store.cell!(c.z, c.x, c.y, { v, e, lod, bbox: tileBBox(this.#scheme!, c), ...(signal ? { signal } : {}) })),
+      );
+      let aborted = false;
+      results.forEach((r, k) => {
+        if (r === null) {
+          aborted = true;
+          this.#perf.countRequest('cell', 'cancelled');
+          return;
+        }
+        this.#addCell(batch[k]!, r, lod);
+        stats.fetched++;
+        if (r.stats) {
+          if (r.stats.browserCache) this.#perf.countRequest('cell', 'cached');
+          stats.bytes += r.stats.bytes;
+          stats.objects += r.stats.objects;
+          stats.serverMs = Math.max(stats.serverMs, r.stats.serverMs ?? 0);
+          stats.dbMs += r.stats.dbMs ?? 0;
+          stats.decodeMs += r.stats.decodeMs;
+        }
+      });
+      if (aborted || signal?.aborted) return false;
+    }
+    return true;
+  }
+
+  #addCell(c: TileCoord, r: WorkingSetResult, lod: number): void {
+    this.#cells.set(cellKeyOf(c), {
+      z: c.z,
+      x: c.x,
+      y: c.y,
+      tooMany: r.truncated,
+      ids: r.elements.map((e) => e.id),
+      hasInstances: r.elements.some((e) => e.kind === 'insert'),
+    });
+    if (!r.truncated && r.elements.length > 0) this.#addWorking(r.elements, lod > 0);
+  }
+
+  /**
+   * Lets cells go, and with them every object no remaining cell touches. Membership is by
+   * footprint rather than by the ids a cell arrived with, so objects added since (own drawings,
+   * colleagues' changes) are kept or let go by the same rule.
+   */
+  #dropCells(scheme: TileScheme, keys: readonly string[]): void {
+    if (keys.length === 0) return;
+    for (const k of keys) this.#cells.delete(k);
+    const boxes = [...this.#cells.values()].filter((h) => !h.tooMany).map((h) => tileBBox(scheme, h));
+    const gone: string[] = [];
+    for (const [id, rec] of this.#records) if (!boxes.some((b) => intersects(rec.bbox, b))) gone.push(id);
+    this.#removeWorking(gone);
+  }
+
+  /** After the cells changed: the change check's area, the tile mask, snapping. */
+  #afterCells(): void {
+    this.#backdropLayer?.refreshTileMask(this.#coverage.kind === 'loaded' ? tileMaskKey(this.#cells) : '');
+    this.#afterWorkingChange();
+  }
+
+  /**
+   * Replaces simplified geometry by exact geometry for these objects (spec U). Resolves with the
+   * number replaced.
+   */
+  async #ensureExact(ids: readonly string[]): Promise<number> {
+    const todo = ids.filter((id) => this.#approx.has(id));
+    if (todo.length === 0) return 0;
+    let n = 0;
+    for (let i = 0; i < todo.length; i += 2000) {
+      const exact = await this.#store.getExact(todo.slice(i, i + 2000));
+      this.#addWorking(exact.filter((r) => this.#records.has(r.id)));
+      n += exact.length;
+    }
+    this.#invalidateSnapCache();
+    return n;
   }
 
   /** Drops objects that no longer touch the loaded area. */
@@ -1525,6 +2007,8 @@ export class CadEngine {
   #afterWorkingChange(): void {
     // New, deleted or moved-into-view objects: cached snap candidates are stale.
     this.#invalidateSnapCache();
+    // Highlights drawn over WebGL follow the records they show.
+    if (this.#webgl) this.#restyle();
     this.#events.onElementsChanged();
   }
 
@@ -1535,7 +2019,8 @@ export class CadEngine {
   #retessellateIfZoomed(): void {
     const tolerance = this.#displayTolerance();
     if (this.#toleranceAtLoad === 0 || tolerance >= this.#toleranceAtLoad / 2) return;
-    const arcs = [...this.#records.values()].filter((r) => r.kind === 'arc');
+    // Under WebGL circles are rings drawn for a zoom too.
+    const arcs = [...this.#records.values()].filter((r) => r.kind === 'arc' || (this.#webgl && r.kind === 'circle'));
     if (arcs.length > 0) this.#addWorking(arcs);
     this.#toleranceAtLoad = tolerance;
   }
@@ -1564,7 +2049,11 @@ export class CadEngine {
       coords: el.coords,
       ...(el.params ? { params: el.params } : {}),
       version,
-      bbox: recordBBox(el.coords, el.params),
+      ...(el.kind === 'text' ? { text: el.text ?? '' } : {}),
+      bbox:
+        el.kind === 'text'
+          ? textBBox([el.coords[0]![0]!, el.coords[0]![1]!], el.text ?? '', textParams(el.params))
+          : recordBBox(el.coords, el.params),
     };
   }
 
@@ -1704,12 +2193,18 @@ function describeKind(kind: ElementKind | undefined): string {
       return 'Circle';
     case 'arc':
       return 'Arc';
+    case 'text':
+      return 'Text';
     default:
       return 'Object';
   }
 }
 
-function toFeature(rec: ElementRecord, tolerance: number): Feature | null {
+/**
+ * The feature drawn for a record. `ring`: a circle as a polygon of short chords (within
+ * `tolerance`), for WebGL, which draws no true circles (spec Y).
+ */
+function toFeature(rec: ElementRecord, tolerance: number, ring = false): Feature | null {
   let feature: Feature | null = null;
   const xy = rec.coords.map((c) => [c[0]!, c[1]!]);
 
@@ -1723,7 +2218,15 @@ function toFeature(rec: ElementRecord, tolerance: number): Feature | null {
     };
     feature = new Feature(new LineString(tessellate(arc, tolerance).map((p) => [p[0], p[1]])));
   } else if (rec.kind === 'circle' && rec.params) {
-    feature = new Feature(new CircleGeom([rec.params['cx']!, rec.params['cy']!], rec.params['r']!));
+    const circle = new CircleGeom([rec.params['cx']!, rec.params['cy']!], rec.params['r']!);
+    feature = new Feature(ring ? fromCircle(circle, circleSegments(rec.params['r']!, tolerance)) : circle);
+  } else if (rec.kind === 'text' && xy[0]) {
+    // The text's box is the feature (selection, rectangle selection); the text is drawn at its
+    // anchor by the text layer's style (text spec §2, §4).
+    const anchor: [number, number] = [xy[0][0]!, xy[0][1]!];
+    const box = textCorners(anchor, rec.text ?? '', textParams(rec.params));
+    feature = new Feature(new Polygon([[...box, box[0]!]]));
+    feature.set('anchor', new Point(anchor));
   } else if (rec.kind === 'point') {
     feature = new Feature(new Point(xy[0]!));
   } else if (rec.kind === 'polygon') {

@@ -15,6 +15,7 @@
     "@wcad/store-contract": "workspace:*",
     "@wcad/store-postgis": "workspace:*",
     "@wcad/tiling": "workspace:*",
+    "ioredis": "^5.4.1",
     "pg": "^8.13.1"
   },
   "devDependencies": {

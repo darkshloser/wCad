@@ -19,9 +19,10 @@ import { codeToKind, kindToCode } from './kinds.ts';
  * Layout, little-endian, version 1:
  *
  *   header   'WCE1' | u8 flags (bit0 truncated) | u32 count | str crs
- *   element  str id | str layerId | u8 kind | u8 flags (bit0 z, bit1 params) | u32 version
+ *   element  str id | str layerId | u8 kind | u8 flags (bit0 z, bit1 params, bit2 text) | u32 version
  *            | f64×4 bbox | u32 nCoords | f64×(2|3)×nCoords
  *            | [u8 nParams | nParams × (u8 key | [str name when key=255] | f64 value)]
+ *            | [str text]   (text-spec §6; data without bit2 reads as before)
  *   str      u16 byteLength | UTF-8 bytes
  */
 
@@ -31,7 +32,11 @@ export const ELEMENTS_MEDIA_TYPE = 'application/vnd.wcad.elements';
 export const WORKING_SET_LIMIT = 20_000;
 
 const MAGIC = [0x57, 0x43, 0x45, 0x31]; // 'WCE1'
-const PARAM_KEYS = ['cx', 'cy', 'r', 'startAngle', 'endAngle', 'ccw', 'rx', 'ry', 'rotation'] as const;
+// New keys only ever go at the end: the index is what travels.
+const PARAM_KEYS = ['cx', 'cy', 'r', 'startAngle', 'endAngle', 'ccw', 'rx', 'ry', 'rotation', 'height', 'widthFactor', 'halign', 'valign'] as const;
+
+/** Version of the element format, part of cell addresses so cached cells of an older one are not reused. */
+export const ELEMENTS_FORMAT_VERSION = 2;
 const CUSTOM_KEY = 255;
 
 export interface ElementBatch {
@@ -78,7 +83,8 @@ export function encodeElements(batch: ElementBatch): Uint8Array {
     let o = 0;
     dv.setUint8(o, kindToCode(el.kind));
     o += 1;
-    dv.setUint8(o, (hasZ ? 1 : 0) | (params.length > 0 ? 2 : 0));
+    const hasText = typeof el.text === 'string';
+    dv.setUint8(o, (hasZ ? 1 : 0) | (params.length > 0 ? 2 : 0) | (hasText ? 4 : 0));
     o += 1;
     dv.setUint32(o, el.version, true);
     o += 4;
@@ -108,6 +114,7 @@ export function encodeElements(batch: ElementBatch): Uint8Array {
         out(f);
       }
     }
+    if (typeof el.text === 'string') str(el.text);
   }
 
   const result = new Uint8Array(size);
@@ -187,7 +194,19 @@ export function decodeElements(input: ArrayBuffer | Uint8Array): ElementBatch {
         params[name] = f64();
       }
     }
-    elements[n] = { id, projectId: '', layerId, kind, crs, coords, ...(params ? { params } : {}), version, bbox };
+    const text = flags & 4 ? str() : undefined;
+    elements[n] = {
+      id,
+      projectId: '',
+      layerId,
+      kind,
+      crs,
+      coords,
+      ...(params ? { params } : {}),
+      ...(text !== undefined ? { text } : {}),
+      version,
+      bbox,
+    };
   }
   if (o !== bytes.length) throw new Error('Unexpected bytes after element data');
   return { truncated, elements };

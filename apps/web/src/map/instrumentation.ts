@@ -25,6 +25,20 @@ export interface PerfSnapshot {
   readonly lastTileError: string | null;
   readonly heapMb: number | null;
   readonly hitTestP95Ms: number;
+  /** Slowest 5 % of recent frames, in ms (performance spec Q). */
+  readonly frameP95Ms: number;
+  /** Requests by kind and outcome (spec Q): what was asked, cancelled, served from a cache or skipped. */
+  readonly requests: Readonly<Record<RequestKind, RequestCounts>>;
+}
+
+export type RequestKind = 'tile' | 'cell';
+export interface RequestCounts {
+  started: number;
+  cancelled: number;
+  /** Answered by the browser's cache or local storage, no server work. */
+  cached: number;
+  /** Not requested at all (tile inside loaded cells, in-between zoom level). */
+  skipped: number;
 }
 
 interface MemoryInfo {
@@ -42,6 +56,8 @@ export class PerfMonitor {
 
   readonly #tileTimes: number[] = [];
   readonly #hitTestTimes: number[] = [];
+  readonly #frameTimes: number[] = [];
+  readonly #requests: Record<RequestKind, RequestCounts> = { tile: emptyCounts(), cell: emptyCounts() };
   #tileErrors = 0;
   #lastTileError: string | null = null;
 
@@ -52,6 +68,8 @@ export class PerfMonitor {
 
     const tick = (now: number) => {
       this.#frameMs = now - this.#lastFrame;
+      // Only while the tab is drawing: a background tab's gaps are not slow frames.
+      if (document.visibilityState === 'visible' && this.#frameMs < 1000) push(this.#frameTimes, this.#frameMs);
       this.#lastFrame = now;
       this.#frames++;
 
@@ -77,6 +95,11 @@ export class PerfMonitor {
 
   recordTileLoad(ms: number): void {
     push(this.#tileTimes, ms);
+  }
+
+  /** Counts one request outcome (spec Q). */
+  countRequest(kind: RequestKind, outcome: keyof RequestCounts, n = 1): void {
+    this.#requests[kind][outcome] += n;
   }
 
   recordTileError(detail?: string): void {
@@ -106,12 +129,17 @@ export class PerfMonitor {
       lastTileError: this.#lastTileError,
       heapMb: memory ? round(memory.usedJSHeapSize / 1024 / 1024) : null,
       hitTestP95Ms: round(percentile(this.#hitTestTimes, 0.95)),
+      frameP95Ms: round(percentile(this.#frameTimes, 0.95)),
+      requests: { tile: { ...this.#requests.tile }, cell: { ...this.#requests.cell } },
     };
   }
 
   reset(): void {
     this.#tileTimes.length = 0;
     this.#hitTestTimes.length = 0;
+    this.#frameTimes.length = 0;
+    this.#requests.tile = emptyCounts();
+    this.#requests.cell = emptyCounts();
     this.#tileErrors = 0;
     this.#lastTileError = null;
     this.#minFps = Number.POSITIVE_INFINITY;
@@ -119,6 +147,10 @@ export class PerfMonitor {
 }
 
 const SAMPLE_LIMIT = 500;
+
+function emptyCounts(): RequestCounts {
+  return { started: 0, cancelled: 0, cached: 0, skipped: 0 };
+}
 
 function push(arr: number[], value: number): void {
   arr.push(value);

@@ -29,6 +29,10 @@ export interface ApiResponse {
   readonly body?: unknown;
   /** Set for non-JSON bodies (the binary element format); `body` is then a Uint8Array. */
   readonly contentType?: string;
+  /** Extra headers (caching of cells, cache hit or miss). */
+  readonly headers?: Readonly<Record<string, string>>;
+  /** `body` is already gzip-compressed (cached cells, performance spec X). */
+  readonly gzipped?: boolean;
 }
 
 export type Handler = (req: ApiRequest) => Promise<ApiResponse>;

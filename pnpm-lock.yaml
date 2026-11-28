@@ -41,6 +41,9 @@ importers:
       '@wcad/tiling':
         specifier: workspace:*
         version: link:../../packages/tiling
+      ioredis:
+        specifier: ^5.4.1
+        version: 5.11.1
       pg:
         specifier: ^8.13.1
         version: 8.23.0
