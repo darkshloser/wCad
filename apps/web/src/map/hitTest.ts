@@ -14,7 +14,8 @@ import { Circle as CircleGeom, Polygon } from 'ol/geom';
  *
  * Rules: the object nearest the cursor within `tolerance` (map units); the inside of a polygon or
  * circle counts as on it (they are drawn filled). On a tie, the more specific object wins — a point
- * over a line over an area — so a point on a boundary stays pickable.
+ * over a line over an area — so a point on a boundary stays pickable. Features without an
+ * `elementId` are ignored.
  */
 export function pickNearest(features: Iterable<Feature>, at: readonly [number, number], tolerance: number): Feature | null {
   let best: Feature | null = null;
@@ -22,7 +23,8 @@ export function pickNearest(features: Iterable<Feature>, at: readonly [number, n
   let bestRank = Number.POSITIVE_INFINITY;
   for (const f of features) {
     const geom = f.getGeometry();
-    if (!geom) continue;
+    // Only objects can be picked: a feature without an object id (a sketch) is never the answer.
+    if (!geom || f.get('elementId') == null) continue;
     let d: number;
     let rank: number;
     if (geom instanceof CircleGeom) {

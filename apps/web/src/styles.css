@@ -81,6 +81,13 @@ button.primary { background: var(--accent); border-color: var(--accent); width: 
 }
 .status-bar .spacer { flex: 1; }
 .status-bar .message { color: var(--text); font-family: inherit; }
+/* One line, always the same height: a status bar that grows with a long message shrinks the map,
+   and OpenLayers then keeps the centre, so every object on screen jumps by half the difference —
+   between two clicks of a drawing, or between drawing an object and clicking it. Long messages
+   are cut with "…" and shown in full in the tooltip. */
+.status-bar { flex-wrap: nowrap; white-space: nowrap; overflow: hidden; height: 26px; box-sizing: border-box; flex: none; }
+.status-bar > * { flex: none; }
+.status-bar .message { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 .status-bar .perf { padding: 0 6px; border-left: 1px solid var(--border); }
 .status-bar .perf.good { color: #68d391; }

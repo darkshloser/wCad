@@ -69,6 +69,29 @@ def fixture_path(name: str) -> Optional[Path]:
     return path if path.exists() else None
 
 
+# The TypeScript storage contract: packages/store-contract in a checkout, mounted read-only at
+# /store-contract in the container. Its test-data/ holds the cases both languages run.
+CONTRACT = "packages/store-contract"
+CONTRACT_MOUNT = Path("/store-contract")
+
+
+def contract_file(relative: str) -> Optional[Path]:
+    """A file of packages/store-contract (e.g. "src/kinds.ts"), in a checkout or the container."""
+    here = Path(__file__).resolve()
+    for candidate in [parent / CONTRACT / relative for parent in here.parents] + [CONTRACT_MOUNT / relative]:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def shared_case(name: str) -> Path:
+    """Path to a shared test-case file (packages/store-contract/test-data)."""
+    path = contract_file(f"test-data/{name}")
+    if path is None:
+        raise FileNotFoundError(f"shared test cases {name} not found ({CONTRACT}/test-data or {CONTRACT_MOUNT}/test-data)")
+    return path
+
+
 requires_fixtures = pytest.mark.skipif(
     FIXTURES_DIR is None,
     reason="fixture set not found; run `wcad.ps1 fixtures` (or set WCAD_FIXTURES)",

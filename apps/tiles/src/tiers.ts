@@ -15,9 +15,6 @@ import type { TileCacheTier } from './cache.ts';
 export class ValkeyTier implements TileCacheTier {
   readonly name = 'valkey';
 
-  // Explicit fields, not constructor parameter properties: this service runs under
-  // `node --experimental-strip-types`, which erases types without generating code, and a
-  // parameter property requires a generated assignment.
   readonly #client: Redis;
   readonly #ttlSeconds: number;
 

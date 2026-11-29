@@ -46,9 +46,6 @@ export interface TileCacheOptions {
 export class TileCache {
   readonly stats: TileCacheStats = { hotHits: 0, coldHits: 0, misses: 0, errors: 0, refreshes: 0 };
 
-  // Explicit fields rather than constructor parameter properties: these services run under
-  // `node --experimental-strip-types`, which only erases type annotations and cannot generate
-  // code. A parameter property needs a generated assignment, so it fails to parse there.
   readonly #hot: TileCacheTier;
   readonly #cold: TileCacheTier;
   readonly #opts: TileCacheOptions;

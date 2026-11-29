@@ -17,7 +17,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expireImportFiles, uploadFile } from '../src/imports.ts';
+import { expireImportFiles, uploadFile } from '../src/routes/imports.ts';
 
 let db: TestDb;
 let handle: ReturnType<typeof createApi>;

@@ -1,8 +1,8 @@
 # Snapping while drawing — specification (v2)
 
 Status: **agreed with the product owner (2026-11-17); implemented** — rules and geometry in
-`apps/web/src/map/snapping.ts`, settings in `apps/web/src/snapSettings.ts` (both unit-tested in
-`apps/web/test/`), map wiring in `apps/web/src/map/engine.ts`, menu in
+`apps/web/src/map/rules/snapping.ts`, settings in `apps/web/src/settings/snapSettings.ts` (both unit-tested in
+`apps/web/test/`), the snapper in `apps/web/src/map/engine/snapper.ts`, menu in
 `apps/web/src/components/SnapMenu.tsx`, browser tests in `apps/web/e2e/tools.spec.ts`
 ("snapping spec").
 Scope: the web client (`apps/web`), drawing tools Point, Line, Polyline, Polygon, Circle, Arc (3 pt).

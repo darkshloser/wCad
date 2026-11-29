@@ -214,6 +214,7 @@ def run_project_import_job(conn: psycopg.Connection, queue: JobQueue, job: Job) 
         "withAttributes": report.with_attributes,
         "attributeErrors": report.attribute_errors,
         "textFormattingDropped": report.text_formatting_dropped,
+        "unreadableTexts": report.unreadable_texts,
         "attributesImported": bool(params.get("attributes", True)),
         "transformation": {"from": source_crs, "to": target_crs} if reprojector else None,
         "curvesAsPolylines": reprojector.curves_as_polylines if reprojector else 0,

@@ -38,6 +38,7 @@ from typing import Any, Iterable, Iterator, Optional
 
 import psycopg
 
+from .dxf_text import DxfTextDecoder
 from .entities import MappedEntity, MappingReport, map_entities
 from .profiling import MemoryProfile
 from .simplify import LOD_TOLERANCES, simplify
@@ -309,13 +310,19 @@ def import_dxf(
     report = MappingReport()
     layers = LayerCache(conn, project_id, match_existing=match_layers)
     source = entities if entities is not None else iter_dxf_entities(path)
+    # How the file's texts were encoded (import spec §2.9); unreadable bytes never stop the import.
+    try:
+        decoder = DxfTextDecoder.for_file(path)
+    except OSError:
+        decoder = DxfTextDecoder()
 
     # Definitions are stored before any entity that references them, so an INSERT never has to be
     # revisited to fill in an id it could not know at the time (principle P5).
     blocks = BlockLibrary(conn, project_id, srid, keep_existing_as=f"import {import_id}" if import_id is not None else None)
     block_count = 0
     if entities is None:
-        block_count = blocks.load(path)
+        block_count = blocks.load(path, decoder)
+        report.unreadable_texts += blocks.unreadable_definitions
         if block_count:
             log.info("stored %s block definitions", f"{block_count:,}")
 
@@ -343,7 +350,7 @@ def import_dxf(
         memory.record(imported)
 
     row_index = 0
-    for mapped in map_entities(source, report, with_attributes=with_attributes):
+    for mapped in map_entities(source, report, with_attributes=with_attributes, text=decoder):
         seen = report.total
         # Rows, not entities: a MINSERT yields several (block-management spec §3).
         row_index += 1

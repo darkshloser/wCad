@@ -7,7 +7,7 @@
 
 import { type FormEvent, useCallback, useEffect, useState } from 'react';
 import { ROLES, ROLE_DESCRIPTION, ROLE_LABEL, type Role, leavesNoOwner } from '@wcad/access/permissions';
-import { type Api, ApiError, type Me, type Member, type ProjectSummary } from '../auth/api.ts';
+import { type Api, ApiError, type Me, type Member, type ProjectSummary } from '../data/api.ts';
 
 /**
  * Project members (access-control spec §3). Everyone in the project sees the list; owners (and

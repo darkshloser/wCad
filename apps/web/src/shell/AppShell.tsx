@@ -5,11 +5,11 @@
 // Proprietary and confidential. Unauthorized copying, use, modification or distribution
 // is prohibited. See the LICENSE file at the root of this repository.
 
-import { forgetLocalCells } from '../auth/cellStore.ts';
+import { forgetLocalCells } from '../data/cellStore.ts';
 import { type FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { defaultRegistry } from '@wcad/geo-core';
 import { ROLE_LABEL } from '@wcad/access/permissions';
-import { Api, ApiError, type Me, type ProjectDetail, type ProjectSummary } from '../auth/api.ts';
+import { Api, ApiError, type Me, type ProjectDetail, type ProjectSummary } from '../data/api.ts';
 import type { AuthSession } from '../auth/oidc.ts';
 import { roleFromPermissions } from './TopBar.tsx';
 

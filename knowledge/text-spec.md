@@ -1,7 +1,11 @@
 # Text — specification
 
-Status: **agreed with the product owner 2026-11-28** (plan of 2026-11-28; remark: at most 100
-characters).
+Status: **agreed with the product owner 2026-11-28; implemented** (at most 100 characters per text).
+
+Code: `packages/store-contract/src/text.ts`, `apps/web/src/map/rules/textRules.ts`,
+`apps/web/src/map/engine/texts.ts`, `apps/web/src/components/TextPlacer.tsx`,
+`apps/workers/wcad_workers/text.py`, `wcad_workers/entities/text.py`, migration 010. Tests:
+`packages/store-contract/test/text.test.ts`, `apps/workers/tests/test_text.py`, `apps/web/e2e/text.spec.ts`.
 
 First step of text support: imported texts shown correctly, a Text tool for new single-line texts,
 and editing in Properties. Moving and rotating texts with the mouse come with the editing tools
@@ -68,5 +72,5 @@ and editing in Properties. Moving and rotating texts with the mouse come with th
 - The binary element format carries the text; cell addresses carry a format version, so cached
   cells without text are not reused.
 - The tile query leaves texts out explicitly.
-- Not in this step: text styles and fonts, texts inside blocks, mouse move/rotate, text search, DXF
-  export.
+- Texts inside blocks are drawn with these rules (block-management spec §4).
+- Not in this step: text styles and fonts, mouse move/rotate, text search, DXF export.

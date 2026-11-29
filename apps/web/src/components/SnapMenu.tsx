@@ -6,7 +6,7 @@
 // is prohibited. See the LICENSE file at the root of this repository.
 
 import { type ReactNode, useEffect, useRef, useState } from 'react';
-import { SNAP_MODES, SNAP_MODE_LABEL, type SnapMode, perpendicularAvailable } from '../map/snapping.ts';
+import { SNAP_MODES, SNAP_MODE_LABEL, type SnapMode, perpendicularAvailable } from '../map/rules/snapping.ts';
 import type { ToolName } from '../map/engine.ts';
 
 /**

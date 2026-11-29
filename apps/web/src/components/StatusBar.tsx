@@ -5,8 +5,8 @@
 // Proprietary and confidential. Unauthorized copying, use, modification or distribution
 // is prohibited. See the LICENSE file at the root of this repository.
 
-import type { PerfSnapshot } from '../map/instrumentation.ts';
-import type { LoadStats } from '../map/workingSetPlan.ts';
+import type { PerfSnapshot } from '../map/rules/instrumentation.ts';
+import type { LoadStats } from '../map/rules/workingSetPlan.ts';
 
 /** Network and loading figures (knowledge/performance-and-sync-spec.md §1). */
 export interface NetSnapshot {
@@ -43,7 +43,7 @@ export function StatusBar(props: {
 
   return (
     <footer className="status-bar">
-      <span className="message">{props.message}</span>
+      <span className="message" title={props.message}>{props.message}</span>
       <span className="spacer" />
       {perf && (
         <>

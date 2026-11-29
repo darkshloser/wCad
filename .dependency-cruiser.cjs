@@ -32,6 +32,25 @@ module.exports = {
       from: { path: '^packages/store-contract/src/GeometryStore' },
       to: { path: '(postgis|sqlite|remote)' },
     },
+    {
+      name: 'map-rules-are-pure',
+      comment:
+        'apps/web/src/map/rules holds the DOM-free, unit-tested rules (CLAUDE.md). They must not ' +
+        'import the engine, layers or UI. (Not importing OpenLayers or React is a convention: ' +
+        'node_modules are excluded from the graph, so this rule cannot see those imports.)',
+      severity: 'error',
+      from: { path: '^apps/web/src/map/rules/' },
+      to: { path: '^apps/web/src/(map/(?!rules/)|shell|components|App)' },
+    },
+    {
+      name: 'data-does-not-use-the-map',
+      comment:
+        'apps/web/src/data (API client, stores, fetching) may use the pure map rules but not the ' +
+        'map engine, layers or UI.',
+      severity: 'error',
+      from: { path: '^apps/web/src/data/' },
+      to: { path: '^apps/web/src/(map/(?!rules/)|shell|components|App)' },
+    },
     { name: 'no-circular', severity: 'error', from: {}, to: { circular: true } },
     { name: 'no-orphans', severity: 'warn', from: { orphan: true, pathNot: ['\\.d\\.ts$', 'config'] }, to: {} },
   ],

@@ -213,6 +213,11 @@ services:
     volumes:
       - ./apps/workers:/app
       - ./fixtures:/fixtures
+      # The TypeScript storage contract, read-only: the test cases shared with the TypeScript tests
+      # (test-data/: CSV parsing, text boxes) and kinds.ts, which the kind-code test compares.
+      - ./packages/store-contract:/store-contract:ro
+      # The baseline schema, read by `python -m wcad_workers.testdb` to build the test database.
+      - ./docker/postgis/init.sql:/init.sql:ro
       # Read-only: the workers apply migrations but must never be able to edit them.
       - ./docker/postgis/migrations:/migrations:ro
       - objectstore:/var/lib/wcad/objects
@@ -262,6 +267,8 @@ services:
 
   # Playwright runs against the already-running web and tile services.
   e2e:
+    # Must be the same version as @playwright/test in apps/web/package.json (pinned exactly): the
+    # image carries the browsers that version expects. Change both together.
     image: mcr.microsoft.com/playwright:v1.48.2-jammy
     working_dir: /app
     depends_on:
@@ -277,7 +284,9 @@ services:
       # container localhost:5173/3000/3001/8080 are forwarded to the services by tools/e2e/forward.mjs.
       WCAD_WEB_URL: http://localhost:5173
       WCAD_TILES_URL: http://localhost:3001
-    command: sh -c "node tools/e2e/forward.mjs & corepack enable && pnpm install && pnpm --filter @wcad/web exec playwright test"
+    # pnpm from npm, not corepack: the image's Node 20.18 ships a corepack whose npm signing keys
+    # are out of date ("Cannot find matching keyid"). Same version as package.json packageManager.
+    command: sh -c "node tools/e2e/forward.mjs & npm install -g --silent pnpm@9.12.0 && pnpm install && pnpm --filter @wcad/web exec playwright test"
     profiles: ["tools"]
 
 volumes:

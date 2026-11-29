@@ -72,6 +72,8 @@ test.describe.serial('roles', () => {
 
   test('a Geometry viewer sees the drawing but no attributes', async ({ page }) => {
     await openProject(page, USERS.geometry, project);
+    // The drawing is loaded before the right-click looks for it (as in the Viewer test).
+    await expect(page.locator('.status-bar .count')).toContainText('1');
     const box = (await page.locator('.map').boundingBox())!;
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { button: 'right' });

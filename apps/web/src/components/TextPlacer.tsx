@@ -7,7 +7,7 @@
 
 import { useState } from 'react';
 import { TEXT_MAX_CHARS } from '@wcad/store-contract';
-import { DEFAULT_TEXT_HEIGHT, parseTextInput } from '../map/textRules.ts';
+import { DEFAULT_TEXT_HEIGHT, parseTextInput } from '../map/rules/textRules.ts';
 
 const HEIGHT_KEY = 'wcad.textHeight';
 

@@ -8,7 +8,7 @@
 import { defaultRegistry } from '@wcad/geo-core';
 import type { ReactNode } from 'react';
 import type { ToolName } from '../map/engine.ts';
-import type { SnapMode } from '../map/snapping.ts';
+import type { SnapMode } from '../map/rules/snapping.ts';
 import { SnapMenu } from './SnapMenu.tsx';
 
 const TOOLS: Array<{ id: ToolName; label: string; hint: string; icon?: ReactNode }> = [

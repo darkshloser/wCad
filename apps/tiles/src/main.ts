@@ -8,8 +8,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { createServer, type ServerResponse } from 'node:http';
-import { promisify } from 'node:util';
-import { gunzip as gunzipCb, gzip as gzipCb } from 'node:zlib';
 import Redis from 'ioredis';
 import { Pool } from 'pg';
 import { PostgresStore, fallbackExtentFromEnv } from '@wcad/store-postgis';
@@ -22,6 +20,7 @@ import {
   preparedLevels,
   stripGridTag,
 } from '@wcad/tiling';
+import { acceptsGzip, gunzip, gzip, isGzip } from '@wcad/tiling/compress';
 import { TileCache } from './cache.ts';
 import { ProjectRegistry } from './projects.ts';
 import { TileAccess, TileAccessError } from './access.ts';
@@ -93,9 +92,6 @@ async function renderStored(key: string, scoped: ReturnType<typeof db>): Promise
   return raw.length === 0 ? raw : new Uint8Array(await gzip(raw, { level: 6 }));
 }
 
-const gzip = promisify(gzipCb) as (data: Uint8Array, opts?: { level?: number }) => Promise<Buffer>;
-const gunzip = promisify(gunzipCb) as (data: Uint8Array) => Promise<Buffer>;
-const isGzip = (b: Uint8Array) => b.length > 2 && b[0] === 0x1f && b[1] === 0x8b;
 
 const cache = new TileCache(new ValkeyTier(valkey), new FilesystemTier(TILE_CACHE_PATH), {
   generate: (key) => renderStored(key, db()),
@@ -262,10 +258,10 @@ const server = createServer(async (req, res) => {
     const t2 = performance.now();
     // Stored compressed (spec X); unpacked only for a client that does not accept gzip. Entries
     // cached before compression are sent as they are.
-    const acceptsGzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''));
+    const accepts = acceptsGzip(req.headers['accept-encoding']);
     const gz = isGzip(stored);
-    const body = gz && !acceptsGzip ? new Uint8Array(await gunzip(stored)) : stored;
-    const encoded = gz && acceptsGzip;
+    const body = gz && !accepts ? new Uint8Array(await gunzip(stored)) : stored;
+    const encoded = gz && accepts;
     const elapsed = performance.now() - started;
 
     // Private: a tile is only for users with access to the project. Never cache in shared proxies.

@@ -8,7 +8,7 @@
 import type { FeatureLike } from 'ol/Feature';
 import { Circle as CircleGeom, LineString, MultiPoint, Point, Polygon } from 'ol/geom';
 import { Fill, RegularShape, Stroke, Style } from 'ol/style';
-import { type Background, sketchColours, splitOpenSketch, splitPolygonSketch } from './sketchGeometry.ts';
+import { type Background, sketchColours, splitOpenSketch, splitPolygonSketch } from './rules/sketchGeometry.ts';
 
 /** Role of a feature the engine draws itself (Line and Arc tools) in the sketch layer. */
 export type SketchRole = 'vertex' | 'rubber' | 'cursor';

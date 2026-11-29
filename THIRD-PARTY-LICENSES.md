@@ -21,6 +21,7 @@ wCAD is **proprietary software of Geosoftware Ltd., all rights reserved** (see `
 | React / React DOM | MIT | Safe |
 | RBush | MIT | Safe |
 | Vite, Vitest, TypeScript | MIT / Apache-2.0 | Safe — build/test tooling |
+| ESLint, typescript-eslint, eslint-plugin-react-hooks | MIT | Safe — lint tooling only |
 | fast-check | MIT | Safe |
 | SQLite (incl. WASM build) | Public domain | Safe — no obligations at all |
 | ezdxf | MIT | Safe |

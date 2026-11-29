@@ -5,14 +5,13 @@
 // Proprietary and confidential. Unauthorized copying, use, modification or distribution
 // is prohibited. See the LICENSE file at the root of this repository.
 
-import type { BBox } from '@wcad/geo-core';
+import { type BBox, bboxesIntersect } from '@wcad/geo-core';
 import type {
   Change,
   CommitResult,
   Conflict,
   ElementRecord,
   GeometryStore,
-  NewElement,
   QueryOptions,
   SnapVertex,
 } from './GeometryStore.ts';
@@ -55,7 +54,7 @@ export class MemoryStore implements GeometryStore {
     for (const e of this.#elements.values()) {
       if (e.projectId !== projectId) continue;
       if (layers && !layers.has(e.layerId)) continue;
-      if (!bboxIntersects(e.bbox, bbox)) continue;
+      if (!bboxesIntersect(e.bbox, bbox)) continue;
       out.push(clone(e));
       if (opts.limit !== undefined && out.length >= opts.limit) break;
     }
@@ -69,7 +68,7 @@ export class MemoryStore implements GeometryStore {
 
     for (const e of this.#elements.values()) {
       if (e.projectId !== projectId) continue;
-      if (!bboxIntersects(e.bbox, bbox)) continue;
+      if (!bboxesIntersect(e.bbox, bbox)) continue;
 
       const push = (x: number, y: number, z: number | undefined, role: SnapVertex['role']) => {
         if (x < bbox[0] || x > bbox[2] || y < bbox[1] || y > bbox[3]) return;
@@ -182,10 +181,6 @@ function clone(e: ElementRecord): ElementRecord {
     metadata: e.metadata ? (structuredClone(e.metadata) as Record<string, unknown>) : undefined,
     bbox: [...e.bbox] as unknown as BBox,
   };
-}
-
-function bboxIntersects(a: BBox, b: BBox): boolean {
-  return !(a[2] < b[0] || a[0] > b[2] || a[3] < b[1] || a[1] > b[3]);
 }
 
 export function computeBBox(

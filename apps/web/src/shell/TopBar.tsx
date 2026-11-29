@@ -7,7 +7,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { ROLE_LABEL, type Role } from '@wcad/access/permissions';
-import type { Me, ProjectSummary } from '../auth/api.ts';
+import type { Me, ProjectSummary } from '../data/api.ts';
 
 /** Highest role implied by a permission list, for display. */
 export function roleFromPermissions(perms: readonly string[]): Role | null {

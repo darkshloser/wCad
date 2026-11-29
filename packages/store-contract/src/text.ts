@@ -10,7 +10,7 @@ import type { BBox } from '@wcad/geo-core';
 /**
  * Text objects (knowledge/text-spec.md): the rules shared by the API (checking what is saved), the
  * store (the footprint it indexes) and the browser (drawing and selecting). The Python importer
- * computes the same footprint (wcad_workers/text.py); both run apps/workers/tests/data/text_cases.json.
+ * computes the same footprint (wcad_workers/text.py); both run packages/store-contract/test-data/text_cases.json.
  */
 
 /** Longest text that may be saved (spec §1). Imported texts keep their full content. */

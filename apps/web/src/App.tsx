@@ -12,60 +12,39 @@ import {
   type Coord3,
   defaultRegistry,
   formatCoordinate,
+  inStorageOrder,
   parseCoordinateInput,
   resolveInput,
 } from '@wcad/geo-core';
 import type { ElementRecord } from '@wcad/store-contract';
-import { cellStoreFor, forgetLocalCells } from './auth/cellStore.ts';
+import { cellStoreFor, forgetLocalCells } from './data/cellStore.ts';
 import { CadEngine, type ContextMenuRequest, type ToolName, type ViewState } from './map/engine.ts';
-import { type ViewSettings, loadViewSettings, saveViewSettings, wantsWebGL } from './viewSettings.ts';
-import { loadSnapModes, saveSnapModes } from './snapSettings.ts';
-import type { SnapMode } from './map/snapping.ts';
-import { DEFAULT_TOOL, isDrawingTool } from './map/toolRules.ts';
-import type { PerfSnapshot } from './map/instrumentation.ts';
+import { type ViewSettings, loadViewSettings, saveViewSettings, wantsWebGL } from './settings/viewSettings.ts';
+import { loadSnapModes, saveSnapModes } from './settings/snapSettings.ts';
+import type { SnapMode } from './map/rules/snapping.ts';
+import { DEFAULT_TOOL, isDrawingTool } from './map/rules/toolRules.ts';
+import type { PerfSnapshot } from './map/rules/instrumentation.ts';
 import { Toolbar } from './components/Toolbar.tsx';
 import { PropertiesPanel } from './components/PropertiesPanel.tsx';
 import { CommandLine } from './components/CommandLine.tsx';
 import { type NetSnapshot, StatusBar } from './components/StatusBar.tsx';
 import { TopBar } from './shell/TopBar.tsx';
 import { MembersPanel } from './shell/MembersPanel.tsx';
-import { ImportDialog } from './shell/ImportDialog.tsx';
+import { ImportDialog } from './shell/import/ImportDialog.tsx';
 import { TextPlacer, rememberTextHeight } from './components/TextPlacer.tsx';
-import { ImportsPanel } from './shell/ImportsPanel.tsx';
+import { ImportsPanel } from './shell/import/ImportsPanel.tsx';
 import { BlocksPanel } from './shell/BlocksPanel.tsx';
 import { STATUS_LABEL, isActive, progressPercent } from './import/importRules.ts';
-import { fitExtent, isZoomExtentsCommand, parseSavedView, savedViewKey } from './map/viewFit.ts';
-import { type Api, type BlockAttribute, type Me, type ProjectDetail, apiTimings } from './auth/api.ts';
+import { fitExtent, isZoomExtentsCommand } from './map/rules/viewFit.ts';
+import { type Api, type BlockAttribute, type Me, type ProjectDetail, apiTimings } from './data/api.ts';
 import type { AuthSession } from './auth/oidc.ts';
-import { RemoteStore } from './auth/RemoteStore.ts';
+import { RemoteStore } from './data/RemoteStore.ts';
+import { ViewMenu } from './components/ViewMenu.tsx';
+import { graphicsEnv, rememberWebGLFailure } from './settings/graphicsEnv.ts';
+import { browserStorage, loadView, saveView } from './settings/viewMemory.ts';
 
 /** Tile service location; the backdrop is shown only when it is configured. */
 const TILE_SERVICE_URL = (import.meta.env['VITE_TILE_SERVICE_URL'] as string | undefined) ?? '';
-
-/** Where this browser last left a project (selection spec §4.3). */
-function loadView(projectId: string): ViewState | null {
-  try {
-    return parseSavedView(browserStorage()?.getItem(savedViewKey(projectId)) ?? null);
-  } catch {
-    return null;
-  }
-}
-function saveView(projectId: string, view: ViewState): void {
-  try {
-    browserStorage()?.setItem(savedViewKey(projectId), JSON.stringify(view));
-  } catch {
-    // Storage full or blocked: the next visit fits the data instead.
-  }
-}
-
-/** localStorage, or undefined where merely touching it throws (some privacy modes). */
-function browserStorage(): Storage | undefined {
-  try {
-    return window.localStorage;
-  } catch {
-    return undefined;
-  }
-}
 
 export interface AppProps {
   readonly project: ProjectDetail;
@@ -116,6 +95,12 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
   const [tool, setTool] = useState<ToolName>(DEFAULT_TOOL);
   const [cursor, setCursor] = useState<Coord3>([0, 0, 0]);
   const [status, setStatus] = useState('Ready.');
+  // The message shown now, read when the map is rebuilt (after an import) so it is not replaced.
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  // What the map was last built for: a rebuild of the same project at a new version (after an
+  // import) keeps the message; opening a project (or React re-running the effect) greets.
+  const builtFor = useRef<{ id: string; key: string } | null>(null);
   // View settings from the empty-space menu, remembered per browser (spec §4.1).
   const [view, setView] = useState<ViewSettings>(() => loadViewSettings(browserStorage()));
   const updateView = useCallback((patch: Partial<ViewSettings>) => setView((v) => ({ ...v, ...patch })), []);
@@ -145,6 +130,10 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
       setStatus('You manage this project but have no access to its drawing. Add yourself as a member to see it.');
       return;
     }
+    const key = `${project.editSeq}|${project.tileEpoch}|${JSON.stringify(project.tiling?.extent ?? null)}`;
+    const rebuild = builtFor.current?.id === project.id && builtFor.current.key !== key;
+    const message = statusRef.current;
+    builtFor.current = { id: project.id, key };
     // Cells are kept between sessions per user (performance spec V).
     const store = new RemoteStore(api, project.id, cellStoreFor(me.id));
     storeRef.current = store;
@@ -204,7 +193,8 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
     engine.setBackground(viewRef.current.background);
     engine.setTool(tool);
     engine.setSnapModes(snapModesRef.current);
-    setStatus(`Project "${project.name}" — ${canEdit ? 'you can edit' : 'read-only for your role'}.`);
+    // A rebuild after an import keeps its message ("Import … imported"); opening a project greets.
+    setStatus(rebuild ? message : `Project "${project.name}" — ${canEdit ? 'you can edit' : 'read-only for your role'}.`);
 
     return () => {
       lastView.current = engine.viewState();
@@ -359,7 +349,8 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
         return;
       }
       try {
-        const parsed = parseCoordinateInput(text);
+        // Typed in the CRS's axis order (N,E for EPSG:7801), stored as x = east, y = north.
+        const parsed = inStorageOrder(parseCoordinateInput(text), defaultRegistry.axisLabels(crs));
         const point = resolveInput(parsed, lastPoint);
         engineRef.current?.addTypedPoint(point);
         setLastPoint(point);
@@ -368,7 +359,7 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
         else throw err;
       }
     },
-    [lastPoint, zoomToData, canEdit],
+    [lastPoint, zoomToData, canEdit, crs],
   );
 
   const openProperties = useCallback(async (id: string) => {
@@ -478,7 +469,9 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
             pixel={textPlace.pixel}
             onCancel={() => setTextPlace(null)}
             onSave={async (content, height, rotation) => {
-              const problem = (await engineRef.current?.createText(textPlace.at, content, height, rotation)) ?? 'The map is not ready.';
+              // `null` from the engine means saved; only a missing engine is "not ready".
+              const engine = engineRef.current;
+              const problem = engine ? await engine.createText(textPlace.at, content, height, rotation) : 'The map is not ready.';
               if (problem) return problem;
               rememberTextHeight(height);
               setTextPlace(null);
@@ -514,7 +507,9 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
           onClose={() => setProperties(null)}
           onSaveMetadata={saveMetadata}
           onSaveText={async (id, content, params) => {
-            const problem = (await engineRef.current?.updateText(id, content, params)) ?? 'The map is not ready.';
+            // `null` from the engine means saved; only a missing engine is "not ready".
+            const engine = engineRef.current;
+            const problem = engine ? await engine.updateText(id, content, params) : 'The map is not ready.';
             if (problem) {
               setStatus(problem);
               return problem;
@@ -573,110 +568,6 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
       />
     </div>
   );
-}
-
-/**
- * The view menu (spec §4.1): how the application itself is displayed. Each item applies at once
- * and closes the menu; a check mark shows the current state.
- */
-function ViewMenu(props: {
-  pixel: [number, number];
-  view: ViewSettings;
-  onChange: (patch: Partial<ViewSettings>) => void;
-}) {
-  const { view, onChange } = props;
-  const mark = (on: boolean) => <span className="menu-check">{on ? '✓' : ''}</span>;
-  return (
-    <div
-      className="context-menu view-menu"
-      role="menu"
-      aria-label="View"
-      style={{ left: props.pixel[0], top: props.pixel[1] }}
-    >
-      <div className="menu-heading">View</div>
-      <button role="menuitemcheckbox" aria-checked={view.basemap} onClick={() => onChange({ basemap: !view.basemap })}>
-        {mark(view.basemap)}Basemap
-      </button>
-      <div className="menu-separator" />
-      <button
-        role="menuitemradio"
-        aria-checked={view.background === 'dark'}
-        onClick={() => onChange({ background: 'dark' })}
-      >
-        {mark(view.background === 'dark')}Background: Dark
-      </button>
-      <button
-        role="menuitemradio"
-        aria-checked={view.background === 'light'}
-        onClick={() => onChange({ background: 'light' })}
-      >
-        {mark(view.background === 'light')}Background: Light
-      </button>
-      <div className="menu-separator" />
-      <button
-        role="menuitemcheckbox"
-        aria-checked={view.showPerf}
-        onClick={() => onChange({ showPerf: !view.showPerf })}
-      >
-        {mark(view.showPerf)}Performance readout
-      </button>
-      <div className="menu-separator" />
-      {(() => {
-        const env = graphicsEnv();
-        const on = wantsWebGL(view.graphics, env);
-        return (
-          <button
-            role="menuitemcheckbox"
-            aria-checked={on}
-            disabled={!env.webglSupported}
-            title={
-              env.webglSupported
-                ? 'Draws the editable objects with the graphics card (WebGL). Turn off if drawing looks wrong on this device.'
-                : 'This browser or device does not offer WebGL.'
-            }
-            onClick={() => onChange({ graphics: on ? 'canvas' : 'webgl' })}
-          >
-            {mark(on)}Graphics card drawing (WebGL)
-          </button>
-        );
-      })()}
-    </div>
-  );
-}
-
-/** WebGL fell back to the canvas in this browser at (ms since epoch): 'auto' avoids it for a week. */
-const WEBGL_FAILED_KEY = 'wcad.webglFailedAt';
-const WEBGL_RETRY_MS = 7 * 24 * 3600 * 1000;
-
-function rememberWebGLFailure(): void {
-  try {
-    localStorage.setItem(WEBGL_FAILED_KEY, String(Date.now()));
-  } catch {
-    // Private mode: it is checked again next time.
-  }
-  graphicsEnvCache = null;
-}
-
-/** What the device offers for drawing (performance spec Y). Checked once. */
-let graphicsEnvCache: { webglSupported: boolean; coarsePointer: boolean; failedRecently: boolean } | null = null;
-function graphicsEnv(): { webglSupported: boolean; coarsePointer: boolean; failedRecently: boolean } {
-  if (graphicsEnvCache) return graphicsEnvCache;
-  let failedRecently = false;
-  try {
-    failedRecently = Date.now() - Number(localStorage.getItem(WEBGL_FAILED_KEY) ?? 0) < WEBGL_RETRY_MS;
-  } catch {
-    failedRecently = false;
-  }
-  let webglSupported = false;
-  try {
-    const c = document.createElement('canvas');
-    webglSupported = !!(c.getContext('webgl2') ?? c.getContext('webgl'));
-  } catch {
-    webglSupported = false;
-  }
-  const coarsePointer = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
-  graphicsEnvCache = { webglSupported, coarsePointer, failedRecently };
-  return graphicsEnvCache;
 }
 
 function downloadJson(name: string, data: unknown): void {

@@ -11,7 +11,7 @@ import type { BBox } from '@wcad/geo-core';
  * CSV / TXT point import, browser side (knowledge/import-into-project-spec.md §8): detection of
  * the options and the live preview of the first rows. The whole file is checked by the worker
  * (`csv_import.py`) with the options chosen here. parseNumber, parseAngle and splitLine follow the
- * worker's rules exactly; both run the cases in apps/workers/tests/data/csv_cases.json.
+ * worker's rules exactly; both run the cases in packages/store-contract/test-data/csv_cases.json.
  */
 
 export type CsvEncoding = 'utf-8' | 'windows-1251' | 'windows-1252' | 'iso-8859-1' | 'iso-8859-5' | 'utf-16le' | 'utf-16be';

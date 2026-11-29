@@ -6,6 +6,7 @@
 // is prohibited. See the LICENSE file at the root of this repository.
 
 export * from './types.ts';
+export * from './bbox.ts';
 export * from './crs/definitions.ts';
 export * from './crs/localCrs.ts';
 export * from './crs/registry.ts';

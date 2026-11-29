@@ -1,9 +1,9 @@
 # Style of objects while they are being drawn — specification
 
 Status: **agreed with the product owner (2026-11-18, option B "white construction"); implemented** —
-geometry rules in `apps/web/src/map/sketchGeometry.ts` (unit-tested in
-`apps/web/test/sketchGeometry.test.ts`), OpenLayers styles in `apps/web/src/map/sketchStyle.ts`,
-wiring in `apps/web/src/map/engine.ts`.
+geometry rules in `apps/web/src/map/rules/sketchGeometry.ts` (unit-tested in
+`apps/web/test/map/rules/sketchGeometry.test.ts`), OpenLayers styles in `apps/web/src/map/sketchStyle.ts`,
+wiring in `apps/web/src/map/engine.ts` (Draw) and `apps/web/src/map/engine/clickTools.ts` (Line, Arc).
 Related: [selection-spec.md](selection-spec.md), [snapping-spec.md](snapping-spec.md),
 [line-tool-spec.md](line-tool-spec.md).
 

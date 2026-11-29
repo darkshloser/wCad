@@ -115,10 +115,11 @@ $Tasks = [ordered]@{
     'logs'             = 'Tail logs from all services'
     'test'             = 'Unit, property and contract tests'
     'test-integration' = 'Testcontainers suites against real PostGIS'
-    'test-workers'     = 'Python worker suites against real PostGIS'
+    'test-workers'     = 'Python worker suites in a fresh wcad_test database'
     'e2e'              = 'Playwright render-budget tests'
     'typecheck'        = 'Project-wide TypeScript check'
     'depcruise'        = 'Architectural boundary enforcement (guardrail G1)'
+    'lint'             = 'ESLint: unused code, React hooks, files over 600 lines'
     'fixtures'         = 'Generate the standard fixture set'
     'fixture-large'    = 'Generate the 10M-entity fixture (~1.4 GB)'
     'seed'             = 'Bulk-load a fixture for benchmarking (-File fixtures\blocks.dxf)'
@@ -212,8 +213,10 @@ switch ($Task.ToLowerInvariant()) {
     'test-workers' {
         Assert-Docker; Assert-Env
         # Runs against the compose PostGIS: the queue's guarantees are database guarantees, so
-        # these suites skip themselves rather than mock when DATABASE_URL is absent.
-        Invoke-Checked ($Compose + @('run', '--build', '--rm', 'workers', 'pytest', '-q'))
+        # these suites skip themselves rather than mock when DATABASE_URL is absent. They run in a
+        # fresh `wcad_test` database (built from init.sql and every migration on each run), never
+        # in the development database.
+        Invoke-Checked ($Compose + @('run', '--build', '--rm', 'workers', 'python', '-m', 'wcad_workers.testdb', 'pytest', '-q'))
     }
 
     'e2e' {
@@ -224,6 +227,11 @@ switch ($Task.ToLowerInvariant()) {
     'typecheck' {
         Assert-Docker; Assert-Env
         Invoke-Checked ($Tools + @('run', '--build', '--rm', 'test', 'pnpm', 'typecheck'))
+    }
+
+    'lint' {
+        Assert-Docker; Assert-Env
+        Invoke-Checked ($Tools + @('run', '--build', '--rm', 'test', 'pnpm', 'lint'))
     }
 
     'depcruise' {

@@ -1,6 +1,6 @@
 # wCAD — system architecture (as built)
 
-Status: **living document, last updated 2026-11-19.** It describes what is actually running today:
+Status: **living document, last updated 2026-11-29.** It describes what is actually running today:
 containers, ports, data stores, request flows and configuration. The design rationale (principles
 P1–P6, guardrails G1–G4, budgets) stays in
 [docs/CAD-GIS-Web-App-Architecture.md](../docs/CAD-GIS-Web-App-Architecture.md); this file is the
@@ -85,6 +85,13 @@ users. The other ports are published for development and debugging.
 | `objectstore` | api, tiles, workers at `/var/lib/wcad/objects` | Cold tile cache (`tiles/`, keys tagged with the tile grid) and uploaded import files (`uploads/<project>/<upload>.dxf` or `.csv`, plus `<upload>.errors.csv` for a CSV check; chunks in `uploads/<project>/<upload>/` while uploading). Upload files are deleted as soon as their import succeeded or was cancelled; failed ones after 5 days; never-completed uploads after 4 hours |
 | `*_node_modules` | web, api, tiles, test, e2e | Installed packages per container. Disposable: delete when a dependency changes and the container can't find it |
 
+Bind mounts of the `workers` container (development): `./apps/workers` at `/app`, `./fixtures` at
+`/fixtures`, `./docker/postgis/migrations` at `/migrations` (read-only) and
+`./packages/store-contract` at `/store-contract` (read-only; the test cases shared with the
+TypeScript tests in `test-data/`, and `src/kinds.ts` for the kind-code test, used by
+`wcad.ps1 test-workers`) and `./docker/postgis/init.sql` at `/init.sql`
+(read-only; the baseline for the test database).
+
 ### Databases and roles
 
 | Database | Used by | Connects as | Notes |
@@ -92,6 +99,7 @@ users. The other ports are published for development and debugging.
 | `wcad` | api, tiles | **`wcad_app`** (restricted) | Row-level security on every project table; `elements.metadata` readable only via `element_metadata()` |
 | `wcad` | workers, migrations, `test` | owner (`POSTGRES_USER`, default `wcad`) | Never on behalf of a user |
 | `keycloak` | keycloak | owner | Keycloak's own tables; reset with `.\wcad.ps1 keycloak-reset` |
+| `wcad_test` | worker test suites | owner | Dropped and rebuilt (init.sql + every migration) by `python -m wcad_workers.testdb` at the start of each `.\wcad.ps1 test-workers`; the suites never touch `wcad`. Disposable |
 
 Schema:
 - `docker/postgis/init.sql` runs once, on an empty data directory.
@@ -161,7 +169,7 @@ Configured in `apps/web/vite.config.ts` (targets from `API_PROXY_TARGET`, `TILES
 5. Every response carries `Server-Timing` (`db`, `total`).
 
 ### Working copy (objects the user can select, snap to and edit) — in cells (performance spec R–V)
-1. **When:** the engine loads 0.5 s after the view stops moving, and cancels a load still running when it moves again (`SettledLoader`, `apps/web/src/map/loadRules.ts`).
+1. **When:** the engine loads 0.5 s after the view stops moving, and cancels a load still running when it moves again (`SettledLoader`, `apps/web/src/map/rules/loadRules.ts`).
 2. **What:** cells, which are tiles of the project's own pyramid one zoom coarser than the view. View cells come first, nearest the centre, then a ring of half a view (`cellPlan.ts`). A coarser cell already held answers for its finer cells; cells outside the ring are let go.
 3. **Request:** `GET /api/projects/:id/cells/:z/:x/:y?v=<edit counter>&e=<tile epoch>`, made from a Web Worker (cancellable) with `Accept: application/vnd.wcad.elements`.
    - `api` checks the rights, then looks in Valkey (`cell:<project>:<epoch>:<z/x/y>:<lod>:<v>`, 10 minutes). On a miss it builds the cell as `wcad_app`: count first, stop at 20,001 (more → `truncated`), objects at the level of detail the zoom can show (`geom_lod1..3`, exact for curves), WCE1, gzip. It stores the compressed bytes.
@@ -293,12 +301,12 @@ Keycloak realm (`docker/keycloak/realm/wcad-realm.json`):
 
 | Path | Role |
 |---|---|
-| `apps/web` | React + OpenLayers client. `src/map/engine.ts` owns the map; `src/auth/` OIDC and API client; `src/shell/` sign-in gate, project picker, top bar, members; `src/landing/` landing and register pages |
-| `apps/api` | `src/main.ts` HTTP server, CORS, body limits; `src/app.ts` routes; `src/keycloak.ts` admin calls; `src/registration.ts` validation and rate limiter |
+| `apps/web` | React + OpenLayers client. `src/map/engine.ts` owns the map, with its parts in `src/map/engine/`; `src/map/rules/` DOM-free rules; `src/data/` API client, stores, binary decode worker, upload; `src/auth/` OIDC; `src/settings/` per-browser settings; `src/shell/` sign-in gate, project picker, top bar, panels, import; `src/landing/` landing and register pages |
+| `apps/api` | `src/main.ts` HTTP server, CORS, body limits, compression; `src/app.ts` sign-in, rights and route wiring; `src/routes/` routes per area; `src/keycloak.ts` admin calls; `src/registration.ts` validation and rate limiter |
 | `apps/tiles` | `src/main.ts` server; `src/access.ts` token and permission check; `src/tiers.ts` Valkey and object-store cache tiers |
 | `apps/workers` | Python: job queue, DXF import, migrations (`wcad_workers/`) |
 | `packages/access` | Roles and permissions, token verifier, user-scoped database access (`withUser`, `asService`) |
-| `packages/geo-core`, `store-contract`, `store-postgis`, `tiling` | Geometry, storage contract, PostGIS store and project registry, tile maths |
+| `packages/geo-core`, `store-contract`, `store-postgis`, `tiling` | Geometry, storage contract (and `test-data/` shared with Python), PostGIS store and project registry, tile maths (and `@wcad/tiling/compress`, gzip for API and tiles, Node only) |
 | `docker/` | Dockerfiles, `postgis/` schema and migrations, `keycloak/` realm, `nginx/` production web config |
 | `tools/` | Seed loader, fixtures, benchmarks, e2e port forwarder |
 | `wcad.ps1` / `Makefile` | All commands (`up`, `test`, `e2e`, `keycloak-reset`, `projects`, …) |
@@ -354,4 +362,4 @@ When you add or change a **container or service**:
    - §5 configuration;
    - §8 known gaps, when something is left unfinished.
 8. Check new images and dependencies against `THIRD-PARTY-LICENSES.md` (no AGPL/GPL/SSPL linked into wCAD).
-9. Add a line to the session log in `knowledge/project-status.md`.
+9. Add a dated entry to `knowledge/changelog.md`.

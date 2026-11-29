@@ -11,6 +11,10 @@ import { defineConfig, devices } from '@playwright/test';
 export default defineConfig({
   testDir: './e2e',
   timeout: 120_000,
+  // Assertions wait up to 15 s (default 5 s). On a development stack under load — the import
+  // tests leave the workers busy — saving one object has been seen to take 4–5 s, which is not
+  // what these specs test. Speed is measured by renderBudget.spec.ts and the budgets, not here.
+  expect: { timeout: 15_000 },
   fullyParallel: false,
   workers: 1,
   reporter: [['list']],

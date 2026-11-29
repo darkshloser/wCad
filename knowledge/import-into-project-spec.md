@@ -1,6 +1,12 @@
-# Import into the current project — specification and implementation plan
+# Import into the current project — specification
 
-Status: **agreed with the product owner 2026-11-24** (after review of the 2026-11-23 proposal).
+Status: **agreed with the product owner 2026-11-24; implemented.** CSV/TXT points (§8) agreed and
+implemented 2026-11-27; DXF text encoding (§2.9) 2026-11-29.
+
+Code: `apps/api/src/routes/imports.ts`, `apps/workers/wcad_workers/{analyse,importer,project_import,reproject,dxf_text}.py`,
+`wcad_workers/entities/`, `wcad_workers/csv_import/`, `apps/web/src/shell/import/`,
+`apps/web/src/data/upload.ts`, `apps/web/src/import/`. Tests: `apps/workers/tests`,
+`apps/api/test`, `apps/web/test/import`, `apps/web/e2e/import.spec.ts`.
 
 Decisions already taken by the product owner:
 
@@ -100,6 +106,19 @@ tiles, working copy), `system-architecture.md` (containers, flows).
    - **Undo never needs the file.**
    - **Data protection:** the files hold the customer's data and are covered by the same GDPR erasure as the project.
 8. **Audit entries:** `import.started`, `import.completed`, `import.failed`, `import.undone`.
+9. **Text encoding of a DXF** (agreed 2026-11-29). Applies to texts, layer and block names, ATTRIB
+   values and attributes; the check before import uses the same rules, so layer names match.
+
+   | File | How its texts are read |
+   |---|---|
+   | AutoCAD 2007 and later (`AC1021`+) | UTF-8 |
+   | Older, names a code page (`$DWGCODEPAGE`) | That code page |
+   | Older, names no code page | Windows-1251 |
+   | Any older file whose bytes are valid UTF-8 | UTF-8 (files from tools that write UTF-8 into older formats) |
+
+   - Characters that still cannot be read become "�"; the object is imported and the report says
+     how many objects had them. **An unreadable character never stops an import.**
+   - Code: `apps/workers/wcad_workers/dxf_text.py`; tests `tests/test_dxf_text.py`.
 
 ## 3. Coordinate transformation
 
@@ -180,9 +199,9 @@ tiles, working copy), `system-architecture.md` (containers, flows).
 
 ### 5.4 Web client
 - **New modules:**
-  - `shell/ImportDialog.tsx` (the four steps);
-  - `shell/ImportsPanel.tsx` (history, undo);
-  - `auth/upload.ts` and `auth/uploadPlan.ts`: resumable, **adaptive** upload (2026-11-26).
+  - `shell/import/ImportDialog.tsx` (the four steps);
+  - `shell/import/ImportsPanel.tsx` (history, undo);
+  - `data/upload.ts` and `data/uploadPlan.ts`: resumable, **adaptive** upload (2026-11-26).
     - Three parts in flight, sent with XMLHttpRequest for live progress.
     - Parts start at 1 MB and double, up to 8 MB, while each arrives within 2 s.
     - A part with no progress for 60 s is cancelled and sent again at half the size, down to 256 KB.
@@ -197,34 +216,9 @@ tiles, working copy), `system-architecture.md` (containers, flows).
 None for importing into a project (decision of 2026-11-24): the import must run for a signed-in
 user whose rights are checked.
 
-## 6. Implementation steps
+## 7. Still open
 
-Each step ends with its tests passing and `system-architecture.md` / `project-status.md` updated.
-
-| # | Step | Contents | Tests |
-|---|---|---|---|
-| 1 | Data model and rights | Migration 005: `imports`, `uploads`, `elements.import_id`, definer functions, RLS, audit actions | RLS matrix: editor may import, viewer may not; undo by importer/owner only |
-| 2 | Resumable upload | API endpoints, raw-body chunk route, sha256 check, expiry clean-up; `upload.ts` in the browser | Unit: chunk plan and resume. Integration: interrupted upload resumes; wrong hash rejected; size limit |
-| 3 | Analysis | `dxf-analyse` job, fast scan, CRS suggestion (geo-core registry areas) | Python: counts match the full importer on fixtures. Unit: suggestion ranking for overlapping systems |
-| 4 | Import into an existing project | Job extended: `import_id`, layer plan, attributes switch, one import per project | Python: layer merge/create, attributes off, reconciliation unchanged, resume mid-import |
-| 5 | Reprojection | Transform step for vertices, curves (scale and convergence, 1 mm rule), inserts, texts | Python: agreement with PROJ ≤ 1 mm on the parity fixture; curve fallback counted |
-| 6 | Finishing | Bulk change, tile refresh over the extent, extent-change signal, prepared levels, report | Integration: change check reports reload; the client rebuilds the grid on extent change |
-| 7 | Dialog and progress | `ImportDialog`, top-bar chip, report view | Playwright: import `tiny.dxf` into a project end to end; cancel during upload |
-| 8 | History and undo | `ImportsPanel`, undo preview, undo job, cancel = undo | Integration: undo all / keep edited; can't undo twice. Playwright: undo removes the objects |
-| 9 | Docs | README, architecture, `.env.example` | — |
-| 10 | Measurement | Import `attributes-1m.dxf` into an existing project with editors working; record time, peak memory, tile refresh | Numbers in the session log, never assumed |
-
-Steps 1–4 and 7 give a usable feature (same-CRS import into a project). Steps 5, 6 and 8
-complete it as agreed.
-
-## 7. Settled and still open
-
-Settled on 2026-11-24:
-- visibility while importing is progressive;
-- the upload size limit is 4 GB;
-- uploaded files are kept for 5 days.
-
-Still open: a per-layer "skip this layer" option. Not in this version; the layer plan is
+A per-layer "skip this layer" option. Not in this version; the layer plan is
 read-only (match by name).
 
 ---
@@ -273,6 +267,6 @@ Proposal by the product owner (screenshots of 2026-11-27) with these decisions:
 - `imports.format` (`dxf` | `csv`) and the CSV options in `imports.options` (migration 009). `.csv`, `.txt` and `.tsv` files are CSV imports.
 - A CSV upload is `ready` without a scan; `POST …/imports/:iid/analyse` with the options queues a `csv-analyse` job (status *analysing*, then *ready* with the validation summary in `analysis`). Start queues `csv-import`, which counts as an import for "one import per project".
 - The worker writes the error report next to the upload (`<upload>.errors.csv`); `GET …/imports/:iid/error-report` downloads it. It is deleted with the upload.
-- The browser preview (`apps/web/src/import/csv.ts`) and the worker (`csv_import.py`) parse with the same rules; both run the shared cases in `apps/workers/tests/data/csv_cases.json`.
+- The browser preview (`apps/web/src/import/csv.ts`) and the worker (`wcad_workers/csv_import/`) parse with the same rules; both run the shared cases in `packages/store-contract/test-data/csv_cases.json`.
 - Not in this version: point symbol choice (points use the layer's point style), building lines from point codes, thousands separators.
 

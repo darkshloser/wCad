@@ -1,7 +1,7 @@
 # Selection mechanism — specification
 
-Status: **agreed with the product owner; implemented** in `apps/web/src/map/selection.ts` (rules,
-unit-tested in `apps/web/test/selection.test.ts`) and `apps/web/src/map/engine.ts` (wiring), with
+Status: **agreed with the product owner; implemented** in `apps/web/src/map/rules/selection.ts` (rules,
+unit-tested in `apps/web/test/map/rules/selection.test.ts`) and `apps/web/src/map/engine.ts` (wiring; hit test in `apps/web/src/map/hitTest.ts`), with
 browser tests in `apps/web/e2e/tools.spec.ts`.
 Scope: the web client (`apps/web`), the toolbar tools **Pan**, **Select** and the drawing tools.
 

@@ -21,20 +21,12 @@
  *   node --experimental-strip-types tools/bench/tileBench.ts --url http://localhost:3001 --zooms 4,6,8
  */
 
-import { createTileScheme, resolution, tileCount, tilesForBBox } from '@wcad/tiling';
+import { createTileScheme, resolution, tilesForBBox } from '@wcad/tiling';
 import type { BBox } from '@wcad/geo-core';
 import { type BenchAccess, benchAccess } from './benchAuth.ts';
 
 /** Set once signed in; every tile request carries the token (tiles are private). */
 let authToken: () => Promise<string> = async () => '';
-
-interface ProjectInfo {
-  id: string;
-  name: string;
-  crs: string;
-  extent: BBox;
-  elementCount: number;
-}
 
 interface Sample {
   readonly ms: number;

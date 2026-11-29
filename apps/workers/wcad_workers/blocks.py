@@ -39,7 +39,8 @@ import json
 
 import psycopg
 
-from .entities import MappedEntity, MappingReport, display_properties, map_entity
+from .dxf_text import DxfTextDecoder
+from .entities import MappedEntity, MappingReport, display_properties, fix_strings, map_entity
 
 log = logging.getLogger(__name__)
 
@@ -72,21 +73,37 @@ class BlockDefinition:
     attribute_defaults: dict[str, dict[str, str]] = field(default_factory=dict)
     # References to other blocks inside this one: not supported, counted.
     nested: int = 0
+    # Some name, text or attribute had characters the file's code page could not represent.
+    unreadable_text: bool = False
 
     @property
     def entity_count(self) -> int:
         return len(self.entities)
 
 
-def iter_block_definitions(path: str) -> Iterator[BlockDefinition]:
+def _fix_definition_strings(d: BlockDefinition, decoder: DxfTextDecoder) -> None:
+    """Repairs the strings of a definition's objects, exact entries and ATTDEFs."""
+    bad = d.unreadable_text
+    for mapped in d.entities:
+        bad = fix_strings(mapped, decoder) or bad
+    d.exact, b1 = decoder.fix_value(d.exact)
+    d.attribute_definitions, b2 = decoder.fix_value(d.attribute_definitions)
+    d.attribute_defaults, b3 = decoder.fix_value(d.attribute_defaults)
+    d.unreadable_text = bad or b1 or b2 or b3
+
+
+def iter_block_definitions(path: str, text: Optional[DxfTextDecoder] = None) -> Iterator[BlockDefinition]:
     """
     Streams the BLOCKS section without loading the document.
 
     ezdxf's iterdxf indexes every section and can seek to any of them, so the same machinery that
     streams modelspace works here — a 10M-entity file is never materialized just to read its
-    symbol library.
+    symbol library. Every string is repaired with `text` (import spec §2.9), the same decoder the
+    references use, so a reference's block name matches its definition's.
     """
     from ezdxf.addons import iterdxf
+
+    decoder = text or DxfTextDecoder.for_file(path)
 
     doc = iterdxf.opendxf(path)
     try:
@@ -99,8 +116,10 @@ def iter_block_definitions(path: str) -> Iterator[BlockDefinition]:
 
             if dxf_type == "BLOCK":
                 base = getattr(entity.dxf, "base_point", (0.0, 0.0))
+                name, bad = decoder.fix(str(entity.dxf.name))
                 current = BlockDefinition(
-                    name=str(entity.dxf.name),
+                    name=name,
+                    unreadable_text=bad,
                     base_point=(float(base[0]), float(base[1])),
                     base_z=float(base[2]) if len(base) > 2 else 0.0,
                 )
@@ -108,6 +127,7 @@ def iter_block_definitions(path: str) -> Iterator[BlockDefinition]:
 
             if dxf_type == "ENDBLK":
                 if current is not None:
+                    _fix_definition_strings(current, decoder)
                     yield current
                 current = None
                 continue
@@ -323,13 +343,14 @@ class BlockLibrary:
         self._base_points: dict[str, tuple[float, float]] = {}
         # Blocks inside blocks (not supported, spec §1): definitions affected, references left out.
         self.nested_definitions = 0
+        self.unreadable_definitions = 0
         self.nested_references = 0
 
     @property
     def names(self) -> list[str]:
         return sorted(self._ids)
 
-    def load(self, path: str) -> int:
+    def load(self, path: str, text: Optional[DxfTextDecoder] = None) -> int:
         """
         Reads and stores every definition in the file. Returns how many were stored.
 
@@ -343,7 +364,7 @@ class BlockLibrary:
         stored = 0
         pending: list[tuple] = []
 
-        for definition in iter_block_definitions(path):
+        for definition in iter_block_definitions(path, text):
             pending.append(self._row_for(definition))
             stored += 1
             if len(pending) >= BLOCK_BATCH_SIZE:
@@ -367,6 +388,8 @@ class BlockLibrary:
         self._base_points[definition.name] = definition.base_point
         if bbox:
             self._bboxes[definition.name] = bbox
+        if definition.unreadable_text:
+            self.unreadable_definitions += 1
         if definition.nested:
             self.nested_definitions += 1
             self.nested_references += definition.nested

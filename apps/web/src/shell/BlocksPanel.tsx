@@ -6,7 +6,7 @@
 // is prohibited. See the LICENSE file at the root of this repository.
 
 import { useEffect, useMemo, useState } from 'react';
-import type { Api, BlockSummary, ProjectSummary } from '../auth/api.ts';
+import type { Api, BlockSummary, ProjectSummary } from '../data/api.ts';
 
 /**
  * The Blocks side panel (knowledge/block-management-spec.md §6): the project's block definitions

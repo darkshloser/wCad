@@ -30,7 +30,9 @@ test('place a text, edit it in Properties, and find it again after a reload', as
   await input.fill('x'.repeat(120));
   await expect(input).toHaveValue('x'.repeat(100));
   await input.fill('Manhole 12');
-  await page.getByLabel('Text height').fill('5');
+  // 100 m tall: at the opening zoom (about 10 m per pixel) the text box is about 10 px high and
+  // 60 px wide, so the click below lands on it.
+  await page.getByLabel('Text height').fill('100');
   await page.keyboard.press('Enter');
   await expect(status(page)).toContainText('Text created');
   await expect(page.locator('.status-bar .count')).toContainText('1 elements');

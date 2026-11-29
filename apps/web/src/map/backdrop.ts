@@ -16,8 +16,8 @@ import CanvasVectorTileLayerRenderer from 'ol/renderer/canvas/VectorTileLayer';
 import type { FrameState } from 'ol/Map';
 import type { TileCoord as OlTileCoord } from 'ol/tilecoord';
 import { TILE_RENDER_VERSION, type TileScheme } from '@wcad/tiling';
-import { fromBrowserCache } from '../auth/elementFetch.ts';
-import { type ZoomState, mayRequestTiles } from './loadRules.ts';
+import { fromBrowserCache } from '../data/elementFetch.ts';
+import { type ZoomState, mayRequestTiles } from './rules/loadRules.ts';
 import { createTileGrid } from './tileGrid.ts';
 
 /**

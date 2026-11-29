@@ -4,7 +4,6 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import {
-  type TileScheme,
   childTiles,
   createTileScheme,
   isInPyramid,

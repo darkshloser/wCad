@@ -1,6 +1,6 @@
 """
 CSV / TXT point import (knowledge/import-into-project-spec.md §8): value and line rules shared with
-the browser (tests/data/csv_cases.json), the validation summary, duplicates and the error report.
+the browser (packages/store-contract/test-data/csv_cases.json), the validation summary, duplicates and the error report.
 Writing into the database reuses the DXF path (_copy_batch, LayerCache) and is covered there.
 """
 
@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 from pyproj import Transformer
 
+from conftest import shared_case
 from wcad_workers.csv_import import (
     Duplicates,
     analyse_csv,
@@ -33,7 +34,7 @@ from wcad_workers.csv_import import (
     unique_names,
 )
 
-CASES = json.loads((Path(__file__).parent / "data" / "csv_cases.json").read_text(encoding="utf-8"))
+CASES = json.loads(shared_case("csv_cases.json").read_text(encoding="utf-8"))
 
 
 @pytest.mark.parametrize("case", CASES["numbers"], ids=lambda c: repr(c["text"]) + c["decimal"])

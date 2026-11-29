@@ -60,9 +60,6 @@ export function fallbackExtentFromEnv(env: Record<string, string | undefined>): 
 export class ProjectRegistry {
   readonly #cache = new Map<string, { info: ProjectInfo; scheme: TileScheme; at: number }>();
 
-  // Explicit fields, not constructor parameter properties: this service runs under
-  // `node --experimental-strip-types`, which erases types without generating code, and a
-  // parameter property requires a generated assignment.
   readonly #pool: Pool;
   readonly #fallbackExtent: BBox;
   readonly #maxZoom: number;

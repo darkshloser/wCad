@@ -13,7 +13,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:node": "node --experimental-strip-types --test packages/**/test/*.test.ts",
-    "typecheck": "tsc -b --noEmit",
+    "typecheck": "tsc -b --noEmit && pnpm --filter @wcad/web typecheck && pnpm --filter @wcad/api typecheck",
     "lint": "eslint .",
     "depcruise": "depcruise --config .dependency-cruiser.cjs packages apps",
     "dev": "pnpm --filter @wcad/web dev",
@@ -24,8 +24,11 @@
   "devDependencies": {
     "@types/node": "^22.9.0",
     "dependency-cruiser": "^16.4.2",
+    "eslint": "^9.15.0",
+    "eslint-plugin-react-hooks": "^5.0.0",
     "fast-check": "^3.23.1",
     "typescript": "^5.6.3",
+    "typescript-eslint": "^8.15.0",
     "vitest": "^2.1.4"
   }
 }

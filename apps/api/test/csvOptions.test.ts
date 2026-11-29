@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: LicenseRef-Geosoftware-Proprietary
 import { describe, expect, it } from 'vitest';
 import { sanitizeCsvOptions } from '../src/csvOptions.ts';
-import { cleanFileName, importFormat } from '../src/imports.ts';
+import { cleanFileName, importFormat } from '../src/routes/imports.ts';
 
 const base = { encoding: 'utf-8', delimiter: ';', columns: ['id', 'x', 'y'], names: ['ID', 'X', 'Y'], layer: 'Survey' };
 

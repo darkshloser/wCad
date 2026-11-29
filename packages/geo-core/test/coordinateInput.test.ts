@@ -10,6 +10,7 @@ import fc from 'fast-check';
 import {
   CoordinateInputError,
   formatCoordinate,
+  inStorageOrder,
   parseCoordinateInput,
   resolveInput,
 } from '../src/input/coordinateInput.ts';
@@ -121,7 +122,16 @@ describe('typed coordinate entry', () => {
   });
 
   it('formats using the active CRS axis labels rather than hardcoded X/Y', () => {
-    expect(formatCoordinate([1.23456, 2.5, 3], ['N', 'E', 'H'], 2)).toBe('N 1.23  E 2.50  H 3.00');
+    // Stored as x = east, y = north; a northing-first CRS shows y first.
+    expect(formatCoordinate([1.23456, 2.5, 3], ['N', 'E', 'H'], 2)).toBe('N 2.50  E 1.23  H 3.00');
+    expect(formatCoordinate([1.23456, 2.5, 3], ['E', 'N', 'H'], 2)).toBe('E 1.23  N 2.50  H 3.00');
     expect(formatCoordinate([1, 2, 3], ['Lon', 'Lat', 'H'], 0)).toBe('Lon 1  Lat 2  H 3');
+  });
+
+  it('typed N,E input is stored as x = east, y = north; E,N input is unchanged', () => {
+    expect(inStorageOrder(parseCoordinateInput('4680000,500000'), ['N', 'E', 'H'])).toEqual({ mode: 'absolute', point: [500000, 4680000, 0] });
+    expect(inStorageOrder(parseCoordinateInput('@10,5,2'), ['N', 'E', 'H'])).toEqual({ mode: 'relative', delta: [5, 10, 2] });
+    expect(inStorageOrder(parseCoordinateInput('500000,4680000'), ['E', 'N', 'H'])).toEqual({ mode: 'absolute', point: [500000, 4680000, 0] });
+    expect(inStorageOrder(parseCoordinateInput('@50<45'), ['N', 'E', 'H'])).toEqual({ mode: 'polar', distance: 50, angleDeg: 45, relative: true });
   });
 });

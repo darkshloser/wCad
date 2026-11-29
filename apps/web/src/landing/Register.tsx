@@ -5,7 +5,7 @@
 // Proprietary and confidential. Unauthorized copying, use, modification or distribution
 // is prohibited. See the LICENSE file at the root of this repository.
 
-import { type FormEvent, type ReactNode, useState } from 'react';
+import { type FormEvent, type ReactElement, cloneElement, useId, useState } from 'react';
 import type { Route } from '../routes.ts';
 import { CadBackdrop } from './CadBackdrop.tsx';
 import { Wordmark } from './Landing.tsx';
@@ -16,7 +16,7 @@ import {
   isValid,
   validateRegistration,
 } from './registerForm.ts';
-import { ApiError, register } from '../auth/api.ts';
+import { ApiError, register } from '../data/api.ts';
 import './landing.css';
 
 const API_URL = (import.meta.env['VITE_API_URL'] as string | undefined) ?? '/api';
@@ -147,15 +147,21 @@ export function Register(props: { onNavigate: (route: Route) => void; onRegister
   );
 }
 
-function Field(props: { label: string; error?: string | undefined; hint?: string; optional?: boolean; children: ReactNode }) {
+function Field(props: { label: string; error?: string | undefined; hint?: string; optional?: boolean; children: ReactElement }) {
+  // The accessible name is the label alone; the hint or error is its description. Inside the
+  // <label> they would become part of the name ("Password At least 12 characters").
+  const noteId = useId();
+  const note = props.error ? <span id={noteId} className="lp-error">{props.error}</span> : props.hint ? <span id={noteId} className="lp-hint">{props.hint}</span> : null;
   return (
-    <label className={`lp-field ${props.error ? 'lp-field--error' : ''}`}>
-      <span className="lp-field-label">
-        {props.label}
-        {props.optional && <span className="lp-optional">Optional</span>}
-      </span>
-      {props.children}
-      {props.error ? <span className="lp-error">{props.error}</span> : props.hint && <span className="lp-hint">{props.hint}</span>}
-    </label>
+    <div className={`lp-field ${props.error ? 'lp-field--error' : ''}`}>
+      <label className="lp-field-control">
+        <span className="lp-field-label">
+          {props.label}
+          {props.optional && <span className="lp-optional" aria-hidden="true">Optional</span>}
+        </span>
+        {note ? cloneElement(props.children, { 'aria-describedby': noteId }) : props.children}
+      </label>
+      {note}
+    </div>
   );
 }

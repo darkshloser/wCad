@@ -20,12 +20,13 @@ from pathlib import Path
 import ezdxf
 import pytest
 
+from conftest import shared_case
 from wcad_workers.entities import MappingReport, map_entities
 from wcad_workers.importer import iter_dxf_entities
 from wcad_workers.reproject import Reprojector
 from wcad_workers.text import text_bbox, text_params
 
-CASES = json.loads((Path(__file__).parent / "data" / "text_cases.json").read_text(encoding="utf-8"))["boxes"]
+CASES = json.loads(shared_case("text_cases.json").read_text(encoding="utf-8"))["boxes"]
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: repr(c["content"]))

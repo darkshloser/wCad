@@ -5,8 +5,6 @@
 // Proprietary and confidential. Unauthorized copying, use, modification or distribution
 // is prohibited. See the LICENSE file at the root of this repository.
 
-import { promisify } from 'node:util';
-import { gunzip as gunzipCb, gzip as gzipCb } from 'node:zlib';
 import type Redis from 'ioredis';
 import { ELEMENTS_FORMAT_VERSION } from '@wcad/store-contract';
 
@@ -33,8 +31,6 @@ export function cellKey(projectId: string, epoch: string, z: number, x: number, 
   return `cell:${projectId}:${epoch}:${z}/${x}/${y}:${lod}:${v}:f${ELEMENTS_FORMAT_VERSION}`;
 }
 
-export const gzip = promisify(gzipCb) as (data: Uint8Array, opts?: { level?: number }) => Promise<Buffer>;
-export const gunzip = promisify(gunzipCb) as (data: Uint8Array) => Promise<Buffer>;
 
 /** Shared cache in Valkey, as for tiles. A failing cache never fails a request. */
 export class ValkeyCellCache implements CellCache {

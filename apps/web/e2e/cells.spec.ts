@@ -42,6 +42,8 @@ test('objects come back from cells after a reload and stay selectable (S, V)', a
   await page.waitForSelector('.map canvas');
   // Loaded from a cell (from the server, or kept in this browser).
   await expect(page.locator('.status-bar .count')).toContainText('1 elements', { timeout: 30_000 });
+  // A reload opens in Pan, where a click never selects (selection spec §1–2).
+  await page.getByRole('button', { name: 'Select', exact: true }).click();
   await page.mouse.click(c.x, c.y);
   await expect(page.locator('.status-bar .selection')).toHaveText(/1 selected/);
   expect(await requestsTitle(page)).toMatch(/Editable cells: \d+ requested/);

@@ -39,7 +39,13 @@ export async function openFreshProject(page: Page, email: string = USERS.editor)
 }
 
 export async function signOut(page: Page): Promise<void> {
-  await page.getByRole('button', { name: 'Account' }).click();
-  await page.getByRole('menuitem', { name: 'Sign out' }).click();
+  // In a project: the Account menu. On the project picker: its own Sign out button.
+  const account = page.getByRole('button', { name: 'Account' });
+  if (await account.isVisible()) {
+    await account.click();
+    await page.getByRole('menuitem', { name: 'Sign out' }).click();
+  } else {
+    await page.getByRole('button', { name: 'Sign out' }).click();
+  }
   await page.waitForURL(/localhost:5173\/$/, { timeout: 30_000 });
 }

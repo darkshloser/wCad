@@ -19,10 +19,10 @@ from __future__ import annotations
 
 import math
 import re
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import contract_file
 
 from wcad_workers.entities import (
     DXF_TYPE_TO_KIND,
@@ -75,16 +75,9 @@ def test_kind_codes_match_the_typescript_contract():
     sides disagree about what a 3 means, geometry is silently reinterpreted — the kind of bug that
     surfaces months later as "some polylines became polygons".
     """
-    here = Path(__file__).resolve()
-    kinds_ts = None
-    for parent in here.parents:
-        candidate = parent / "packages" / "store-contract" / "src" / "kinds.ts"
-        if candidate.is_file():
-            kinds_ts = candidate
-            break
-
+    kinds_ts = contract_file("src/kinds.ts")
     if kinds_ts is None:
-        pytest.skip("kinds.ts not reachable (running from a packaged image without the monorepo)")
+        pytest.skip("kinds.ts not reachable (no checkout and no /store-contract mount)")
 
     source = kinds_ts.read_text(encoding="utf-8")
     block = re.search(r"ELEMENT_KIND_CODE[^=]*=\s*\{(.*?)\}", source, re.S)

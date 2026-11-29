@@ -56,8 +56,22 @@ def project(conn):
     """A throwaway project, dropped afterwards along with its elements partition."""
     project_id = ensure_project(conn, "pytest-import", f"EPSG:{SRID}")
     yield project_id
+    # A failed test leaves its transaction aborted; roll it back so the clean-up runs and the
+    # failure is reported once, not again as a clean-up error.
+    conn.rollback()
     with conn.cursor() as cur:
         cur.execute("DELETE FROM projects WHERE id = %s", (project_id,))
+    conn.commit()
+
+
+@pytest.fixture()
+def empty_queue(conn):
+    """
+    Claiming takes any waiting job, so a job left by another test would be claimed instead of this
+    test's. Safe to empty: the suites run in their own test database (wcad_workers.testdb).
+    """
+    with conn.cursor() as cur:
+        cur.execute("TRUNCATE job_events, import_jobs RESTART IDENTITY CASCADE")
     conn.commit()
 
 
@@ -313,7 +327,7 @@ def test_extent_is_recorded_so_the_project_can_be_tiled(conn, project):
 
 # --------------------------------------------------------------------------- job integration
 
-def test_a_queued_job_imports_and_reconciles(conn, project):
+def test_a_queued_job_imports_and_reconciles(conn, project, empty_queue):
     path = fixture_path("tiny.dxf")
     if path is None:
         pytest.skip("tiny.dxf missing; run `wcad.ps1 fixtures`")
@@ -332,7 +346,7 @@ def test_a_queued_job_imports_and_reconciles(conn, project):
     assert row["entities_imported"] + row["entities_unsupported"] == row["entities_total"]
 
 
-def test_a_resumed_job_neither_duplicates_nor_skips(conn, project):
+def test_a_resumed_job_neither_duplicates_nor_skips(conn, project, empty_queue):
     """
     Chaos, in miniature.
 
@@ -350,6 +364,7 @@ def test_a_resumed_job_neither_duplicates_nor_skips(conn, project):
         clean = import_dxf(conn, str(path), clean_project, SRID)
         expected_rows = rows_for(conn, clean_project)
     finally:
+        conn.rollback()
         with conn.cursor() as cur:
             cur.execute("DELETE FROM projects WHERE id = %s", (clean_project,))
         conn.commit()

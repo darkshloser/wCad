@@ -1,12 +1,14 @@
 # Performance at scale and background sync — specification
 
-Status: **agreed with the product owner 2026-11-23.**
-- Items B and H–P are approved for implementation.
-- The local-first editing and offline sync design (§3) is agreed in principle; it is implemented after this round.
-- 100M-object tests are **not** run. A 20–30M dummy import file may be prepared later.
+Status: **agreed with the product owner** — items B, H–P on 2026-11-23, Q–Y on 2026-11-27; all
+implemented. Offline sync (§3) is agreed in principle and not implemented yet. 100M-object tests
+are not run; a 20–30M dummy import file may be prepared later.
 
-Measured numbers belong in the session log of `knowledge/project-status.md`. Never report an
-unmeasured budget as passing.
+Code: `apps/web/src/map/engine/{viewLoader,workingCopy,changePoller}.ts`,
+`apps/web/src/map/rules/{cellPlan,loadRules,workingSetPlan}.ts`, `apps/web/src/data/`,
+`apps/api/src/routes/{cells,objects}.ts`, `apps/tiles/src`, `packages/store-postgis/src/tileQuery.ts`.
+
+Measured numbers go in `knowledge/changelog.md`. Never report an unmeasured budget as passing.
 
 ---
 
@@ -18,7 +20,7 @@ unmeasured budget as passing.
   - the 95th-percentile time of API calls.
 - The same numbers are in the browser console when F12 is open.
 
-## 2. Items in this round
+## 2. Round 2 — items B, H–P (2026-11-23)
 
 ### B — fewer database round trips
 - **One transaction per request.** The rights check and the data query share one transaction, and setting the user's identity costs no extra round trip.
@@ -96,6 +98,22 @@ What still needs a connection:
 - attributes of objects you haven't opened before;
 - creating projects, managing members, imports, and signing in again.
 
+## 4. Limits and budgets
+
+| Name | Value |
+|---|---|
+| `WORKING_SET_LIMIT` | 20,000 objects |
+| Prefetch margin | half a view on each side |
+| Settle delay before loading | 0.5 s |
+| Cell size | one zoom level coarser than the view (≈ 1,024 px) |
+| Server cell cache | 10 minutes (Valkey) |
+| `WARM_MAX_TILES` | 1,024 tiles per prepared zoom level |
+| Rights cache | 30 s |
+| Change poll | 30 s while visible |
+| `CHANGE_RETENTION_DAYS` | 30 |
+
+The architecture budgets (`docs/CAD-GIS-Web-App-Architecture.md` §1) are unchanged.
+
 ## 5. Round 3 — faster client, less server load (agreed 2026-11-27)
 
 Agreed with the product owner after the review of 2026-11-27 (steps 0–8, in this order).
@@ -118,7 +136,7 @@ Agreed with the product owner after the review of 2026-11-27 (steps 0–8, in th
 
 ### T — no detailed tiles where cells are loaded (step 3)
 - A tile lying completely inside loaded cells is not requested: the editable copy already draws everything there.
-- Exception: cells with block references keep their tiles, because the editable copy draws a block reference only as its insertion point (blocks in the editable copy are Phase 4).
+- Block references count too: the editable copy draws their shape (block-management spec §4).
 
 ### U — simplified geometry when zoomed out, exact on demand (step 4)
 - A cell carries the stored simplified geometry (`geom_lod1..3`) when its error is under half a screen pixel at that zoom, otherwise exact geometry. Arcs and circles always travel as their exact definition.
@@ -137,19 +155,3 @@ Agreed with the product owner after the review of 2026-11-27 (steps 0–8, in th
 
 ### Y — graphics card drawing (step 8)
 - The editable copy is drawn with WebGL where available, with automatic fallback to the 2D canvas, and a setting to switch it off. Checked on an Android tablet before it is the default there.
-
-## 4. Limits and budgets
-
-| Name | Value |
-|---|---|
-| `WORKING_SET_LIMIT` | 20,000 objects |
-| Prefetch margin | half a view on each side |
-| Settle delay before loading | 0.5 s |
-| Cell size | one zoom level coarser than the view (≈ 1,024 px) |
-| Server cell cache | 10 minutes (Valkey) |
-| `WARM_MAX_TILES` | 1,024 tiles per prepared zoom level |
-| Rights cache | 30 s |
-| Change poll | 30 s while visible |
-| `CHANGE_RETENTION_DAYS` | 30 |
-
-The architecture budgets (`docs/CAD-GIS-Web-App-Architecture.md` §1) are unchanged.

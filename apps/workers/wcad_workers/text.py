@@ -1,6 +1,6 @@
 """
 Text footprint (knowledge/text-spec.md §2), the same rule as packages/store-contract/src/text.ts.
-Both run tests/data/text_cases.json, so the importer stores the box the browser selects by.
+Both run packages/store-contract/test-data/text_cases.json, so the importer stores the box the browser selects by.
 """
 
 # wCAD — CAD/GIS Web Application

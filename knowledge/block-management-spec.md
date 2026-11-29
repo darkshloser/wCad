@@ -1,7 +1,12 @@
 # Block management — specification
 
-Status: **agreed with the product owner 2026-11-28** (review of
-`block_management_system_specification.md` and the clarifications of 2026-11-28).
+Status: **agreed with the product owner 2026-11-28; phase 1 implemented** (§7). Phases 2–4 not started.
+
+Code: migration 011, `apps/api/src/routes/blocks.ts`, `apps/workers/wcad_workers/blocks.py`,
+`wcad_workers/entities/blocks.py`, `apps/web/src/map/rules/blockDraw.ts`,
+`apps/web/src/map/engine/workingCopy.ts`, `apps/web/src/shell/BlocksPanel.tsx`. Tests:
+`apps/workers/tests/test_block*.py`, `apps/web/test/map/rules/blockDraw.test.ts`,
+`apps/api/test`, `apps/web/e2e/blocks.spec.ts`.
 
 A block **definition** is a reusable drawing (e.g. `MANHOLE`) stored once per project. A block
 **reference** (DXF `INSERT`) places a definition at a point with its own rotation, scale and

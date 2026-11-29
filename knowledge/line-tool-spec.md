@@ -2,8 +2,8 @@
 
 Status: **implemented 2026-11-18 at the product owner's request; awaiting review.** The Line
 drawing modes and geometric construction operations to follow will build on it. Rules in
-`apps/web/src/map/lineChain.ts` (unit-tested in `apps/web/test/lineChain.test.ts`), wiring in
-`apps/web/src/map/engine.ts`, browser tests in `apps/web/e2e/tools.spec.ts` ("line tool").
+`apps/web/src/map/rules/lineChain.ts` (unit-tested in `apps/web/test/map/rules/lineChain.test.ts`), the
+tool in `apps/web/src/map/engine/clickTools.ts`, browser tests in `apps/web/e2e/tools.spec.ts` ("line tool").
 
 This document is the source of truth for the Line tool. If the code and this spec disagree, the
 code is wrong unless this spec is updated first.

@@ -25,6 +25,7 @@ import time
 from collections import Counter
 from typing import Any, Iterable, Iterator, Optional
 
+from .dxf_text import DxfTextDecoder
 from .entities import ATTRIBUTE_APPID, DXF_TYPE_TO_KIND, KNOWN_UNSUPPORTED
 from .importer import layer_key
 
@@ -45,6 +46,9 @@ def _pairs(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
 def scan_dxf(path: str) -> dict[str, Any]:
     """Scans the file and returns the analysis (without the project-specific layer plan)."""
     started = time.time()
+    # Read the way the importer reads (import spec §2.9), so the layer names shown before the
+    # import are the names it creates.
+    decoder = DxfTextDecoder.for_file(path)
     types: Counter = Counter()
     layers: Counter = Counter()
     attributes_objects = 0
@@ -74,7 +78,7 @@ def scan_dxf(path: str) -> dict[str, Any]:
             minserts += 1
             minsert_copies += insert_rows * insert_cols
         types[current] += 1
-        layers[layer if layer is not None else "0"] += 1
+        layers[decoder.fix(layer)[0] if layer is not None else "0"] += 1
         if xdata:
             attributes_objects += 1
             if sampled < _ATTRIBUTE_SAMPLE:
@@ -83,11 +87,11 @@ def scan_dxf(path: str) -> dict[str, Any]:
                     value = json.loads("".join(xdata))
                     if isinstance(value, dict):
                         for k in value:
-                            attribute_fields.setdefault(str(k), None)
+                            attribute_fields.setdefault(decoder.fix(str(k))[0], None)
                 except json.JSONDecodeError:
                     pass
 
-    with open(path, "r", encoding="utf-8", errors="replace", newline=None) as f:
+    with open(path, "r", encoding=decoder.encoding, errors="surrogateescape", newline=None) as f:
         for code, value in _pairs(f):
             if code == "0":
                 if section == "ENTITIES":

@@ -22,14 +22,12 @@ import ezdxf
 import pytest
 from pyproj import Transformer
 
+from conftest import fixture_path
 from wcad_workers.analyse import layer_plan, scan_dxf
 from wcad_workers.crs import CRS_DEFINITIONS
 from wcad_workers.entities import ATTRIBUTE_APPID, MappedEntity, MappingReport, map_entities, tessellate_arc
 from wcad_workers.importer import iter_dxf_entities
 from wcad_workers.reproject import CURVE_TOLERANCE, Reprojector, make_reprojector
-
-FIXTURES = Path(__file__).resolve().parents[3] / "fixtures"
-
 
 def _write_sample(path: Path) -> None:
     doc = ezdxf.new("R2000")
@@ -62,8 +60,8 @@ def test_scan_counts_types_layers_attributes_and_extent(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("name", ["tiny.dxf", "small.dxf"])
 def test_scan_object_count_matches_the_full_reader(name: str) -> None:
-    path = FIXTURES / name
-    if not path.exists():
+    path = fixture_path(name)
+    if path is None:
         pytest.skip(f"{name} not generated")
     report = MappingReport()
     for _ in map_entities(iter_dxf_entities(str(path)), report):

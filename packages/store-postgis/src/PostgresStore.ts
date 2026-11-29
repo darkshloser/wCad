@@ -58,9 +58,6 @@ export interface PostgresStoreOptions {
 export class PostgresStore implements GeometryStore {
   readonly name = 'postgis';
 
-  // Explicit fields, not constructor parameter properties: this package is imported by services
-  // and tools that run under `node --experimental-strip-types`, which erases type annotations
-  // without generating code, and a parameter property requires a generated assignment.
   readonly #pool: Pool;
   readonly #scheme: TileScheme;
   readonly #srid: number;

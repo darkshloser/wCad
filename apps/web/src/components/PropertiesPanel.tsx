@@ -7,7 +7,7 @@
 
 import { useEffect, useState } from 'react';
 import { type ElementRecord, TEXT_HALIGN, TEXT_MAX_CHARS, TEXT_VALIGN, textParams } from '@wcad/store-contract';
-import { parseTextInput } from '../map/textRules.ts';
+import { parseTextInput } from '../map/rules/textRules.ts';
 
 /**
  * Element properties plus the free-form JSON metadata editor.

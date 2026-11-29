@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { TEXT_MAX_CHARS, decodeElements, encodeElements, textBBox, textParams, textProblem } from '../src/index.ts';
 
 // Shared with the importer (text spec §2): the box it stores is the box the browser selects by.
-const CASES = JSON.parse(readFileSync(new URL('../../../apps/workers/tests/data/text_cases.json', import.meta.url), 'utf8')).boxes as Array<{
+const CASES = JSON.parse(readFileSync(new URL('../test-data/text_cases.json', import.meta.url), 'utf8')).boxes as Array<{
   anchor: [number, number];
   content: string;
   params: Record<string, number>;

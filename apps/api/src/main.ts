@@ -11,8 +11,9 @@ import pg from 'pg';
 import { asService, createTokenVerifier } from '@wcad/access';
 import { fallbackExtentFromEnv } from '@wcad/store-postgis';
 import { createApi } from './app.ts';
-import { type CellCache, MemoryCellCache, ValkeyCellCache, gunzip, gzip } from './cells.ts';
-import { DEFAULT_CHUNK_BYTES, DEFAULT_MAX_BYTES, expireImportFiles } from './imports.ts';
+import { acceptsGzip, gunzip, gzip } from '@wcad/tiling/compress';
+import { type CellCache, MemoryCellCache, ValkeyCellCache } from './cells.ts';
+import { DEFAULT_CHUNK_BYTES, DEFAULT_MAX_BYTES, expireImportFiles } from './routes/imports.ts';
 import { KeycloakAdmin } from './keycloak.ts';
 import { type RequestTiming, instrumentPool, requestTiming, serverTimingHeader } from './timing.ts';
 
@@ -117,13 +118,13 @@ async function serve(req: IncomingMessage, res: ServerResponse, timing: RequestT
     ip: clientAddress(req),
   });
   res.setHeader('server-timing', serverTimingHeader(timing, performance.now() - started));
-  const acceptsGzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''));
+  const accepts = acceptsGzip(req.headers['accept-encoding']);
   if (response.contentType && response.body instanceof Uint8Array) {
     // Cached cells are stored compressed (performance spec X): sent as they are, or unpacked for
     // the rare client that does not accept gzip.
     let body = Buffer.from(response.body.buffer, response.body.byteOffset, response.body.byteLength);
-    const encoded = response.gzipped === true && acceptsGzip;
-    if (response.gzipped === true && !acceptsGzip) body = await gunzip(body);
+    const encoded = response.gzipped === true && accepts;
+    if (response.gzipped === true && !accepts) body = await gunzip(body);
     res.writeHead(response.status, {
       'content-type': response.contentType,
       'content-length': String(body.length),
@@ -135,7 +136,7 @@ async function serve(req: IncomingMessage, res: ServerResponse, timing: RequestT
     res.end(body);
     return;
   }
-  await send(res, response.status, response.body, acceptsGzip);
+  await send(res, response.status, response.body, accepts);
 }
 
 /**
@@ -155,10 +156,10 @@ function clientAddress(req: IncomingMessage): string {
 /** JSON answers over this size are compressed when the client accepts it (performance spec X). */
 const COMPRESS_FROM_BYTES = 2048;
 
-async function send(res: ServerResponse, status: number, body: unknown, acceptsGzip = false): Promise<void> {
+async function send(res: ServerResponse, status: number, body: unknown, gzipOk = false): Promise<void> {
   const text = body === undefined ? '' : JSON.stringify(body);
   const raw = Buffer.from(text);
-  const compress = acceptsGzip && raw.length >= COMPRESS_FROM_BYTES;
+  const compress = gzipOk && raw.length >= COMPRESS_FROM_BYTES;
   // Level 4: most of the size win for a fraction of the CPU of the default.
   const out = compress ? await gzip(raw, { level: 4 }) : raw;
   res.writeHead(status, {

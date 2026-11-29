@@ -59,6 +59,9 @@ def conn():
 def project(conn):
     project_id = ensure_project(conn, "pytest-blocks", f"EPSG:{SRID}")
     yield project_id
+    # A failed test leaves its transaction aborted; roll it back so the clean-up runs and the
+    # failure is reported once, not again as a clean-up error.
+    conn.rollback()
     with conn.cursor() as cur:
         cur.execute("DELETE FROM projects WHERE id = %s", (project_id,))
     conn.commit()
@@ -204,7 +207,7 @@ def test_instance_extent_covers_the_placed_symbol(conn, project):
              WHERE e.project_id = %s
                AND bd.geometry IS NOT NULL
                AND NOT ST_Contains(
-                     ST_Envelope(e.bbox::geometry),
+                     ST_SetSRID(ST_Envelope(e.bbox::geometry), ST_SRID(bd.geometry)),  -- bbox is a box2d, without SRID
                      ST_Envelope(ST_Affine(bd.geometry,
                        e.transform[1], e.transform[2], e.transform[3],
                        e.transform[4], e.transform[5], e.transform[6]))

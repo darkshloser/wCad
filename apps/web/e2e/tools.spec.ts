@@ -468,8 +468,11 @@ test.describe('snapping spec v2', () => {
   const snapLabel = (page: Page) => page.locator('.status-bar .snap');
   const readout = (page: Page) => page.locator('.status-bar .coordinate');
   const coordOf = async (page: Page) => {
-    const m = /E\s+([\d.-]+)\s+N\s+([\d.-]+)/.exec((await readout(page).textContent()) ?? '');
-    return m ? [Number(m[1]), Number(m[2])] : [NaN, NaN];
+    // [east, north], whichever order the project's CRS shows them in (EPSG:7801 shows N first).
+    const text = (await readout(page).textContent()) ?? '';
+    const e = /\bE\s+([\d.-]+)/.exec(text);
+    const n = /\bN\s+([\d.-]+)/.exec(text);
+    return e && n ? [Number(e[1]), Number(n[1])] : [NaN, NaN];
   };
 
   async function openSnapMenu(page: Page) {

@@ -81,14 +81,14 @@ test-integration: ## Testcontainers suites against a real PostGIS (needs the Doc
 typecheck: ## Project-wide TypeScript check
 	$(TOOLS) run --build --rm test pnpm typecheck
 
-lint: ## Lint
+lint: ## ESLint: unused code, React hooks, files over 600 lines
 	$(TOOLS) run --build --rm test pnpm lint
 
 depcruise: ## Enforce architectural boundaries (guardrail G1)
 	$(TOOLS) run --build --rm test pnpm depcruise
 
-test-workers: ## Python worker suites against real PostGIS
-	$(COMPOSE) run --build --rm workers pytest -q
+test-workers: ## Python worker suites in a fresh wcad_test database
+	$(COMPOSE) run --build --rm workers python -m wcad_workers.testdb pytest -q
 
 e2e: ## Playwright render-budget tests against the running stack
 	$(TOOLS) run --build --rm e2e pnpm --filter @wcad/web exec playwright test
