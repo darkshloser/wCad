@@ -151,9 +151,10 @@ def test_insert_stores_placement_not_exploded_geometry():
     # Principle P5: one stored definition, many cheap placements.
     assert m.kind == "insert"
     assert m.coords == [(100.0, 200.0)]
-    assert m.metadata["block"] == "MANHOLE"
-    assert m.metadata["xscale"] == 2.0
-    assert m.metadata["rotation"] == 45.0
+    # Block-management spec §2.2: placement in its own column, never in the attribute JSON.
+    assert m.block_name == "MANHOLE"
+    assert m.block_ref["xscale"] == 2.0 and m.block_ref["rotation"] == 45.0 and m.block_ref["zscale"] == 1.0
+    assert m.metadata is None
 
 
 # --------------------------------------------------------------------------- curves

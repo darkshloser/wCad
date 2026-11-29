@@ -338,6 +338,72 @@ describe('working copy and change log (performance-and-sync spec)', () => {
     expect(row.bbox).toBe('BOX(500300 4650300,500306 4650302)');
   });
 
+  it('blocks: list with counts, exact definitions, ATTRIB values for Owners only (block-management spec)', async () => {
+    const layer = (await db.owner.query('SELECT id FROM layers WHERE project_id = $1 ORDER BY id LIMIT 1', [P])).rows[0].id;
+    const definition = {
+      incomplete: false,
+      basePoint: [0, 0, 0],
+      entities: [{ kind: 'circle', params: { cx: 0, cy: 0, r: 1 }, z: 0, layer: '0', color: 0, linetype: 'BYBLOCK', lineweight: -2 }],
+      attributeDefinitions: [{ tag: 'ASSET_ID', position: [0, -1.5, 0], height: 0.3, rotation: 0, invisible: false, constant: false }],
+    };
+    const blockId = (
+      await db.owner.query(
+        `INSERT INTO block_definitions (project_id, name, geometry, bbox, base_point, entity_count, definition, attribute_defaults)
+         VALUES ($1, 'MANHOLE', ST_SetSRID(ST_GeomFromText('GEOMETRYCOLLECTION(POINT(0 0))'), 7801), 'BOX(-1 -1,1 1)'::box2d, '{0,0}', 1, $2, $3) RETURNING id`,
+        [P, definition, { ASSET_ID: { prompt: 'Asset id', default: 'MH-?' } }],
+      )
+    ).rows[0].id as string;
+    const ref = (
+      await db.owner.query(
+        `INSERT INTO elements (project_id, layer_id, kind, srid, geom, bbox, bbox_diag, block_id, transform, block_ref, block_attributes, metadata)
+         VALUES ($1, $2, 8, 7801, ST_SetSRID(ST_MakePoint(500400, 4650400), 7801), 'BOX(500399 4650399,500401 4650401)'::box2d, 2.8,
+                 $3, '{1,0,0,1,500400,4650400}', '{"rotation": 0, "xscale": 1, "yscale": 1, "zscale": 1}',
+                 '[{"tag": "ASSET_ID", "value": "MH-00125"}]', '{"note": "users own"}') RETURNING id::text`,
+        [P, layer, blockId],
+      )
+    ).rows[0].id as string;
+
+    const list = b(await call('viewer', 'GET', `/projects/${P}/blocks`)).blocks;
+    expect(list.find((x: any) => x.name === 'MANHOLE')).toMatchObject({ references: 1, incomplete: false, attributeTags: ['ASSET_ID'] });
+    const [def] = b(await call('geoview', 'POST', `/projects/${P}/block-definitions`, { ids: [blockId] })).definitions;
+    expect(def).toMatchObject({ name: 'MANHOLE', incomplete: false, entities: [{ kind: 'circle', color: 0 }] });
+    expect(JSON.stringify(def)).not.toContain('MH-?'); // defaults are for Owners
+    // The reference carries its definition and placement; not its ATTRIB values.
+    const [seen] = b(await call('viewer', 'POST', `/projects/${P}/exact`, { ids: [ref] })).elements;
+    expect(seen).toMatchObject({ kind: 'insert', blockId, transform: [1, 0, 0, 1, 500400, 4650400], blockRef: { zscale: 1 } });
+    expect(JSON.stringify(seen)).not.toContain('MH-00125');
+    // ATTRIB values: Owners only.
+    expect(b(await call('owner', 'GET', `/projects/${P}/elements/${ref}/block-attributes`)).attributes).toEqual([{ tag: 'ASSET_ID', value: 'MH-00125' }]);
+    for (const who of ['editor', 'viewer', 'geoview']) {
+      expect((await call(who, 'GET', `/projects/${P}/elements/${ref}/block-attributes`)).status).toBe(403);
+    }
+    // The application role cannot read the Owner-only columns at all.
+    await expect(db.app.query('SELECT block_attributes FROM elements LIMIT 1')).rejects.toThrow(/permission denied/);
+    await expect(db.app.query('SELECT attribute_defaults FROM block_definitions LIMIT 1')).rejects.toThrow(/permission denied/);
+  });
+
+  it('migration 011 moves block placement out of the attribute JSON and marks old definitions incomplete', async () => {
+    const layer = (await db.owner.query('SELECT id FROM layers WHERE project_id = $1 ORDER BY id LIMIT 1', [P])).rows[0].id;
+    const old = (
+      await db.owner.query(`INSERT INTO block_definitions (project_id, name, base_point, entity_count) VALUES ($1, 'OLD', '{2,3}', 0) RETURNING id`, [P])
+    ).rows[0].id;
+    const el = (
+      await db.owner.query(
+        `INSERT INTO elements (project_id, layer_id, kind, srid, geom, bbox, bbox_diag, block_id, metadata)
+         VALUES ($1, $2, 8, 7801, ST_SetSRID(ST_MakePoint(500500, 4650500), 7801), 'BOX(500500 4650500,500500 4650500)'::box2d, 0, $3,
+                 '{"block": "OLD", "xscale": 2, "yscale": 2, "rotation": 30, "owner": "city"}') RETURNING id`,
+        [P, layer, old],
+      )
+    ).rows[0].id;
+    const { readFileSync } = await import('node:fs');
+    await db.owner.query(readFileSync(new URL('../../../docker/postgis/migrations/011_blocks.sql', import.meta.url), 'utf8'));
+    const row = (await db.owner.query('SELECT block_ref, metadata FROM elements WHERE id = $1', [el])).rows[0];
+    expect(row.block_ref).toEqual({ rotation: 30, xscale: 2, yscale: 2, zscale: 1 });
+    expect(row.metadata).toEqual({ owner: 'city' });
+    const def = (await db.owner.query('SELECT definition FROM block_definitions WHERE id = $1', [old])).rows[0].definition;
+    expect(def).toMatchObject({ incomplete: true, basePoint: [2, 3, 0] });
+  });
+
   it('deletes are logged, and a client too far behind is told to reload', async () => {
     const seq = b(await call('owner', 'GET', `/projects/${P}`)).editSeq as string;
     const del = await call('editor', 'POST', `/projects/${P}/commit`, { changes: [{ op: 'delete', id: first, baseVersion: 1 }] });

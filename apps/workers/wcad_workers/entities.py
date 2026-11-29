@@ -131,6 +131,12 @@ class MappedEntity:
     text: Optional[str] = None
     # MTEXT whose formatting codes were dropped (counted in the import report).
     formatting_dropped: bool = False
+    # Block references (block-management spec §2.2): the block's name, the reference's placement
+    # and display data (elements.block_ref) and its ATTRIB values (elements.block_attributes,
+    # Owners only). Never in `metadata`, which is the user's own information.
+    block_name: Optional[str] = None
+    block_ref: Optional[dict[str, Any]] = None
+    block_attributes: Optional[list[dict[str, Any]]] = None
 
     @property
     def code(self) -> int:
@@ -154,6 +160,10 @@ class MappingReport:
     attribute_errors: int = 0
     # MTEXT that kept its words and line breaks but lost formatting (text spec §1).
     text_formatting_dropped: int = 0
+    # MINSERT grids expanded into their copies (block-management spec §3): the entities, and the
+    # rows written beyond one per entity.
+    minserts: int = 0
+    minsert_extra: int = 0
     unsupported: Counter = field(default_factory=Counter)
     failed: Counter = field(default_factory=Counter)
     errors: list[dict[str, Any]] = field(default_factory=list)
@@ -198,6 +208,8 @@ class MappingReport:
             "with_attributes": self.with_attributes,
             "attribute_errors": self.attribute_errors,
             "text_formatting_dropped": self.text_formatting_dropped,
+            "minserts": self.minserts,
+            "minsert_copies": self.minserts + self.minsert_extra,
             "errors": self.errors,
         }
 
@@ -395,12 +407,16 @@ def map_entity(entity: Any, tolerance: float = DEFAULT_SAGITTA_TOLERANCE) -> Map
             z_values=[_z(entity.dxf.insert)],
             # Principle P5: the placement, not the exploded geometry. Block definitions are stored
             # once and referenced; resolving them is the block stage's job.
-            metadata={
-                "block": str(entity.dxf.name),
+            block_name=str(entity.dxf.name),
+            block_ref={
+                "rotation": float(getattr(entity.dxf, "rotation", 0.0) or 0.0),
                 "xscale": float(getattr(entity.dxf, "xscale", 1.0) or 1.0),
                 "yscale": float(getattr(entity.dxf, "yscale", 1.0) or 1.0),
-                "rotation": float(getattr(entity.dxf, "rotation", 0.0) or 0.0),
+                "zscale": float(getattr(entity.dxf, "zscale", 1.0) or 1.0),
+                **display_properties(entity),
+                **_grid(entity),
             },
+            block_attributes=_attribs(entity),
         )
 
     if dxf_type in ("SOLID", "3DFACE"):
@@ -542,7 +558,13 @@ def map_entities(
         if mapped.formatting_dropped:
             report.text_formatting_dropped += 1
         report.record_mapped()
-        yield mapped
+        if mapped.kind == "insert" and mapped.block_ref and "grid" in mapped.block_ref:
+            copies = list(expand_minsert(mapped))
+            report.minserts += 1
+            report.minsert_extra += len(copies) - 1
+            yield from copies
+        else:
+            yield mapped
 
 
 # Attributes travel in each entity's extended data (XDATA) under this registered application
@@ -645,4 +667,91 @@ def _map_mtext(entity: Any, layer: str) -> MappedEntity:
         text=plain,
         formatting_dropped=formatting,
     )
+
+
+# ------------------------------------------------------------------------------------ blocks
+
+def display_properties(entity: Any) -> dict[str, Any]:
+    """
+    Colour, line type and lineweight as in the file (block-management spec §1): colour index (0 =
+    BYBLOCK, 256 = BYLAYER) or true colour, line type name (BYLAYER, BYBLOCK or a name), lineweight
+    (-1 BYLAYER, -2 BYBLOCK, -3 default, else hundredths of a mm). Stored now, drawn later.
+    """
+    dxf = entity.dxf
+    out: dict[str, Any] = {}
+    color = getattr(dxf, "color", None)
+    out["color"] = int(color) if color is not None else 256
+    has = getattr(dxf, "hasattr", None)
+    if has is not None and has("true_color"):
+        out["trueColor"] = int(dxf.true_color)
+    out["linetype"] = str(getattr(dxf, "linetype", "BYLAYER") or "BYLAYER")
+    lw = getattr(dxf, "lineweight", None)
+    out["lineweight"] = int(lw) if lw is not None else -1
+    return out
+
+
+def _grid(entity: Any) -> dict[str, Any]:
+    """MINSERT: rows × columns of copies (expanded at import, spec §3)."""
+    dxf = entity.dxf
+    rows = int(getattr(dxf, "row_count", 1) or 1)
+    cols = int(getattr(dxf, "column_count", 1) or 1)
+    if rows <= 1 and cols <= 1:
+        return {}
+    return {
+        "grid": {
+            "rows": rows,
+            "columns": cols,
+            "rowSpacing": float(getattr(dxf, "row_spacing", 0.0) or 0.0),
+            "columnSpacing": float(getattr(dxf, "column_spacing", 0.0) or 0.0),
+        }
+    }
+
+
+def _attribs(entity: Any) -> Optional[list[dict[str, Any]]]:
+    """A reference's ATTRIB values with their text placement (spec §2.2). None when it has none."""
+    out: list[dict[str, Any]] = []
+    for a in getattr(entity, "attribs", None) or []:
+        try:
+            dxf = a.dxf
+            pos = getattr(dxf, "insert", None)
+            out.append(
+                {
+                    "tag": str(getattr(dxf, "tag", "")),
+                    "value": str(getattr(dxf, "text", "") or ""),
+                    "position": [*_xy(pos), _z(pos)] if pos is not None else None,
+                    "height": float(getattr(dxf, "height", 0.0) or 0.0),
+                    "rotation": float(getattr(dxf, "rotation", 0.0) or 0.0),
+                    "invisible": bool(int(getattr(dxf, "flags", 0) or 0) & 1),
+                }
+            )
+        except Exception:  # noqa: BLE001 - one unreadable attribute must not lose the reference
+            continue
+    return out or None
+
+
+def expand_minsert(m: MappedEntity):
+    """
+    A MINSERT's copies (spec §3): rows × columns references, spaced in the reference's rotated frame,
+    each with the same attribute values and its row and column.
+    """
+    ref = dict(m.block_ref or {})
+    grid = ref.pop("grid")
+    theta = math.radians(float(ref.get("rotation", 0.0)))
+    cos, sin = math.cos(theta), math.sin(theta)
+    x0, y0 = m.coords[0]
+    for r in range(int(grid["rows"])):
+        for c in range(int(grid["columns"])):
+            dx = c * float(grid["columnSpacing"])
+            dy = r * float(grid["rowSpacing"])
+            point = (x0 + dx * cos - dy * sin, y0 + dx * sin + dy * cos)
+            yield MappedEntity(
+                "insert",
+                m.layer,
+                [point],
+                z_values=m.z_values,
+                metadata=m.metadata,
+                block_name=m.block_name,
+                block_ref={**ref, "minsert": {"row": r, "column": c}},
+                block_attributes=m.block_attributes,
+            )
 

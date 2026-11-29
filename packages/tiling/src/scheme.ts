@@ -205,10 +205,10 @@ export function gridTag(scheme: TileScheme): string {
 
 /**
  * Version of what a tile contains. Raised whenever tile content changes for existing data (2: points
- * are drawn at every zoom, 2026-11-27), so tiles cached before — on the server and in browsers, which
+ * are drawn at every zoom, 2026-11-27; 3: block references as a diamond marker, 2026-11-28), so tiles cached before — on the server and in browsers, which
  * keep tiles "forever" under their address — are never reused.
  */
-export const TILE_RENDER_VERSION = 2;
+export const TILE_RENDER_VERSION = 3;
 
 /**
  * Cache key of a tile on a specific grid, tile epoch and render version:

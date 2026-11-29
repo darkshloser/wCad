@@ -58,3 +58,24 @@ describe('wire format carries texts (text spec §6)', () => {
     expect(decodeElements(encodeElements({ truncated: false, elements: [point] })).elements[0]!.text).toBeUndefined();
   });
 });
+
+describe('wire format carries block references (block-management spec §4)', () => {
+  it('round-trips the definition id and the 2D transform', () => {
+    const ref = {
+      id: '9',
+      projectId: '',
+      layerId: '2',
+      kind: 'insert' as const,
+      crs: 'EPSG:7801',
+      coords: [[500_400, 4_650_400]],
+      blockId: '77',
+      transform: [0.5, -0.8660254037844386, 0.8660254037844386, 0.5, 500_400.125, 4_650_400.875],
+      version: 1,
+      bbox: [500_399, 4_650_399, 500_401, 4_650_401] as [number, number, number, number],
+    };
+    const back = decodeElements(encodeElements({ truncated: false, elements: [ref] })).elements[0]!;
+    expect(back.blockId).toBe('77');
+    expect(back.transform).toEqual(ref.transform); // bit-exact doubles
+  });
+});
+

@@ -89,14 +89,26 @@ class Reprojector:
             return self._curve(m)
         coords = self.points(m.coords)
         metadata = m.metadata
-        if m.kind == "insert" and metadata:
+        block_ref = m.block_ref
+        block_attributes = m.block_attributes
+        if m.kind == "insert" and block_ref is not None:
             _, scale, rotation = self.local_frame(m.coords[0][0], m.coords[0][1], 1.0)
-            metadata = {
-                **metadata,
-                "xscale": float(metadata.get("xscale", 1.0)) * scale,
-                "yscale": float(metadata.get("yscale", 1.0)) * scale,
-                "rotation": float(metadata.get("rotation", 0.0)) + math.degrees(rotation),
+            block_ref = {
+                **block_ref,
+                "xscale": float(block_ref.get("xscale", 1.0)) * scale,
+                "yscale": float(block_ref.get("yscale", 1.0)) * scale,
+                "rotation": float(block_ref.get("rotation", 0.0)) + math.degrees(rotation),
             }
+            # ATTRIB text positions are in the file's coordinates: they move with the reference.
+            if block_attributes:
+                moved = []
+                for a in block_attributes:
+                    pos = a.get("position")
+                    if pos:
+                        x, y = self.point(float(pos[0]), float(pos[1]))
+                        a = {**a, "position": [x, y, pos[2] if len(pos) > 2 else 0.0]}
+                    moved.append(a)
+                block_attributes = moved
         params = m.params
         if m.kind == "text" and params:
             # Text spec §3: the anchor moves; the height follows the local scale and the rotation
@@ -116,6 +128,9 @@ class Reprojector:
             metadata=metadata,
             text=m.text,
             formatting_dropped=m.formatting_dropped,
+            block_name=m.block_name,
+            block_ref=block_ref,
+            block_attributes=block_attributes,
         )
 
     def _curve(self, m: MappedEntity) -> MappedEntity:

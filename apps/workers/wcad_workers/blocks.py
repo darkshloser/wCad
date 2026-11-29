@@ -35,9 +35,11 @@ import struct
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
 
+import json
+
 import psycopg
 
-from .entities import MappedEntity, MappingReport, map_entity
+from .entities import MappedEntity, MappingReport, display_properties, map_entity
 
 log = logging.getLogger(__name__)
 
@@ -47,7 +49,13 @@ log = logging.getLogger(__name__)
 BLOCK_BATCH_SIZE = 1_000
 
 BLOCK_CONTENT_TYPES = frozenset(
-    {"BLOCK", "ENDBLK", "POINT", "LINE", "CIRCLE", "ARC", "ELLIPSE", "LWPOLYLINE", "POLYLINE", "TEXT", "MTEXT", "SOLID", "3DFACE"}
+    {
+        "BLOCK", "ENDBLK", "POINT", "LINE", "CIRCLE", "ARC", "ELLIPSE", "LWPOLYLINE", "POLYLINE", "TEXT",
+        "MTEXT", "SOLID", "3DFACE",
+        # Read to be stored (ATTDEF) or counted (INSERT: blocks inside blocks are not supported,
+        # block-management spec §1) — never silently skipped.
+        "ATTDEF", "INSERT",
+    }
 )
 
 
@@ -56,6 +64,14 @@ class BlockDefinition:
     name: str
     base_point: tuple[float, float]
     entities: list[MappedEntity] = field(default_factory=list)
+    # The exact, complete definition (block-management spec §2.1): one entry per object.
+    exact: list[dict[str, Any]] = field(default_factory=list)
+    base_z: float = 0.0
+    # ATTDEF placement (visible to all) and prompts/defaults by tag (Owners only).
+    attribute_definitions: list[dict[str, Any]] = field(default_factory=list)
+    attribute_defaults: dict[str, dict[str, str]] = field(default_factory=dict)
+    # References to other blocks inside this one: not supported, counted.
+    nested: int = 0
 
     @property
     def entity_count(self) -> int:
@@ -86,6 +102,7 @@ def iter_block_definitions(path: str) -> Iterator[BlockDefinition]:
                 current = BlockDefinition(
                     name=str(entity.dxf.name),
                     base_point=(float(base[0]), float(base[1])),
+                    base_z=float(base[2]) if len(base) > 2 else 0.0,
                 )
                 continue
 
@@ -98,12 +115,72 @@ def iter_block_definitions(path: str) -> Iterator[BlockDefinition]:
             if current is None:
                 continue
 
+            if dxf_type == "INSERT":
+                current.nested += 1
+                continue
+            if dxf_type == "ATTDEF":
+                _read_attdef(entity, current)
+                continue
+
             try:
-                current.entities.append(map_entity(entity))
+                mapped = map_entity(entity)
+                current.entities.append(mapped)
+                current.exact.append(exact_entry(entity, mapped))
             except Exception:  # noqa: BLE001 - a bad entity must not lose the whole definition
                 log.debug("skipping unmappable entity in block %s", current.name, exc_info=True)
     finally:
         doc.close()
+
+
+def exact_entry(entity: Any, mapped: MappedEntity) -> dict[str, Any]:
+    """
+    One object of a definition, exactly (spec §2.1): curves by their definition, texts with their
+    content and parameters, coordinates with Z, and the file's layer, colour, line type, lineweight.
+    """
+    entry: dict[str, Any] = {"kind": mapped.kind, "layer": mapped.layer, **display_properties(entity)}
+    if mapped.kind in ("arc", "circle") and mapped.params:
+        entry["params"] = mapped.params
+        z = mapped.z_values[0] if mapped.z_values else 0.0
+        entry["z"] = z
+    else:
+        zs = mapped.z_values if mapped.z_values and len(mapped.z_values) == len(mapped.coords) else None
+        entry["coords"] = [[x, y, zs[i] if zs else 0.0] for i, (x, y) in enumerate(mapped.coords)]
+    if mapped.kind == "text":
+        entry["text"] = mapped.text or ""
+        entry["params"] = mapped.params or {}
+    return entry
+
+
+def _read_attdef(entity: Any, block: BlockDefinition) -> None:
+    """ATTDEF: tag and placement for everyone; prompt and default value Owners only (spec §5)."""
+    dxf = entity.dxf
+    tag = str(getattr(dxf, "tag", ""))
+    pos = getattr(dxf, "insert", None)
+    flags = int(getattr(dxf, "flags", 0) or 0)
+    block.attribute_definitions.append(
+        {
+            "tag": tag,
+            "position": [float(pos[0]), float(pos[1]), float(pos[2]) if len(pos) > 2 else 0.0] if pos is not None else None,
+            "height": float(getattr(dxf, "height", 0.0) or 0.0),
+            "rotation": float(getattr(dxf, "rotation", 0.0) or 0.0),
+            "invisible": bool(flags & 1),
+            "constant": bool(flags & 2),
+        }
+    )
+    block.attribute_defaults[tag] = {
+        "prompt": str(getattr(dxf, "prompt", "") or ""),
+        "default": str(getattr(dxf, "text", "") or ""),
+    }
+
+
+def definition_document(definition: BlockDefinition) -> dict[str, Any]:
+    """block_definitions.definition (spec §2.1)."""
+    return {
+        "incomplete": False,
+        "basePoint": [definition.base_point[0], definition.base_point[1], definition.base_z],
+        "entities": definition.exact,
+        "attributeDefinitions": definition.attribute_definitions,
+    }
 
 
 # ------------------------------------------------------------------------------------ geometry
@@ -244,6 +321,9 @@ class BlockLibrary:
         self._suffix = keep_existing_as
         self._bboxes: dict[str, tuple[float, float, float, float]] = {}
         self._base_points: dict[str, tuple[float, float]] = {}
+        # Blocks inside blocks (not supported, spec §1): definitions affected, references left out.
+        self.nested_definitions = 0
+        self.nested_references = 0
 
     @property
     def names(self) -> list[str]:
@@ -287,6 +367,9 @@ class BlockLibrary:
         self._base_points[definition.name] = definition.base_point
         if bbox:
             self._bboxes[definition.name] = bbox
+        if definition.nested:
+            self.nested_definitions += 1
+            self.nested_references += definition.nested
 
         return (
             self._project_id,
@@ -295,6 +378,8 @@ class BlockLibrary:
             f"BOX({bbox[0]!r} {bbox[1]!r},{bbox[2]!r} {bbox[3]!r})" if bbox else None,
             list(definition.base_point),
             definition.entity_count,
+            json.dumps(definition_document(definition)),
+            json.dumps(definition.attribute_defaults) if definition.attribute_defaults else None,
         )
 
     def _write(self, rows: list[tuple]) -> None:
@@ -305,13 +390,16 @@ class BlockLibrary:
             # rather than one per row.
             cur.executemany(
                 """
-                INSERT INTO block_definitions (project_id, name, geometry, bbox, base_point, entity_count)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                INSERT INTO block_definitions
+                    (project_id, name, geometry, bbox, base_point, entity_count, definition, attribute_defaults)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (project_id, name) DO UPDATE
                     SET geometry = EXCLUDED.geometry,
                         bbox = EXCLUDED.bbox,
                         base_point = EXCLUDED.base_point,
-                        entity_count = EXCLUDED.entity_count
+                        entity_count = EXCLUDED.entity_count,
+                        definition = EXCLUDED.definition,
+                        attribute_defaults = EXCLUDED.attribute_defaults
                 """,
                 rows,
             )
@@ -348,8 +436,8 @@ class BlockLibrary:
         Returns (None, None, None) for a block this file never defined — a dangling reference,
         which is stored as a bare point rather than dropped.
         """
-        metadata = entity.metadata or {}
-        name = str(metadata.get("block", ""))
+        ref = entity.block_ref or {}
+        name = str(entity.block_name or "")
         block_id = self.id_for(name)
         if block_id is None:
             return (None, None, None)
@@ -357,9 +445,9 @@ class BlockLibrary:
         transform = insert_transform(
             entity.coords[0],
             self.base_point_for(name),
-            float(metadata.get("xscale", 1.0)),
-            float(metadata.get("yscale", 1.0)),
-            float(metadata.get("rotation", 0.0)),
+            float(ref.get("xscale", 1.0)),
+            float(ref.get("yscale", 1.0)),
+            float(ref.get("rotation", 0.0)),
         )
 
         definition_box = self.bbox_for(name)

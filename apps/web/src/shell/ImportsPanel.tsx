@@ -204,6 +204,18 @@ function Report(props: { imp: ImportInfo }) {
         </p>
       )}
       {r.layersCreated && r.layersCreated.length > 0 && <p>New layers: {r.layersCreated.join(', ')}.</p>}
+      {(r.nestedBlocks?.references ?? 0) > 0 && (
+        <p className="import-note">
+          Blocks inside blocks are not supported: {r.nestedBlocks!.references.toLocaleString('en')} inner blocks in {r.nestedBlocks!.definitions.toLocaleString('en')}{' '}
+          block definitions were not imported.
+        </p>
+      )}
+      {(r.minserts ?? 0) > 0 && (
+        <p>
+          {r.minserts!.toLocaleString('en')} grid insertions (MINSERT) expanded into {(r.minsertCopies ?? 0).toLocaleString('en')} block references.
+        </p>
+      )}
+      {(r.withBlockAttributes ?? 0) > 0 && <p>{r.withBlockAttributes!.toLocaleString('en')} block references with attribute values.</p>}
       {skipped.length > 0 && <p>Not imported (type not supported yet): {skipped.map(([t, n]) => `${t} ${n}`).join(', ')}.</p>}
       {failed.length > 0 && <p>Failed: {failed.map(([t, n]) => `${t} ${n}`).join(', ')}.</p>}
       {r.errors && r.errors.length > 0 && (

@@ -58,6 +58,7 @@ import {
 } from './cellPlan.ts';
 import { SettledLoader } from './loadRules.ts';
 import { circleSegments, pickNearest } from './hitTest.ts';
+import { type BlockDefinitionData, placeBlock } from './blockDraw.ts';
 import { olTextPlacement, textFont, textVisible } from './textRules.ts';
 import { PerfMonitor, type PerfSnapshot } from './instrumentation.ts';
 import {
@@ -304,6 +305,14 @@ export class CadEngine {
   readonly #highlightSource = new VectorSource<Feature>();
   /** Texts (text spec §4): their own canvas layer, above the rest, also when WebGL draws the rest. */
   readonly #textSource = new VectorSource<Feature>();
+  /** Block definitions by id, loaded once (block-management spec §4), and those being loaded. */
+  readonly #blockDefs = new Map<string, BlockDefinitionData>();
+  readonly #blockDefsWanted = new Set<string>();
+  /** Definitions the server did not return (deleted, or not visible): asked for once only. */
+  readonly #blockDefsMissing = new Set<string>();
+  #blockDefsTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Extra features of a block reference: the texts inside its block. */
+  readonly #blockExtras = new Map<string, Feature[]>();
   #textLayer: VectorLayer<VectorSource<Feature>>;
   #highlightLayer: VectorLayer<VectorSource<Feature>>;
   #sketchSource = new VectorSource<Feature>();
@@ -926,7 +935,7 @@ export class CadEngine {
     const features: Feature[] = [];
     for (const rec of this.#records.values()) {
       if (rec.kind === 'text') continue; // the text layer does not depend on the renderer
-      const f = toFeature(rec, tolerance, this.#webgl);
+      const f = rec.kind === 'insert' && this.#blockDefs.has(rec.blockId ?? '') ? this.#blockFeatures(rec, tolerance)?.main : toFeature(rec, tolerance, this.#webgl);
       if (f) {
         f.setId(rec.id);
         features.push(f);
@@ -1120,8 +1129,11 @@ export class CadEngine {
   #textStyle = (feature: FeatureLike, resolution: number): Style[] | undefined => {
     const id = feature.get('elementId') as string | undefined;
     const rec = id ? this.#records.get(id) : undefined;
-    if (!rec || rec.kind !== 'text') return undefined;
-    const p = textParams(rec.params);
+    // A text inside a block carries its own content and parameters (block-management spec §4).
+    const blockText = feature.get('blockText') as { text: string; params: Record<string, number> } | undefined;
+    if (!rec || (rec.kind !== 'text' && !blockText)) return undefined;
+    const p = textParams(blockText ? blockText.params : rec.params);
+    const content = blockText ? blockText.text : (rec.text ?? '');
     const selected = this.#selectedIds.has(rec.id);
     const hover = rec.id === this.#hoverId || rec.id === this.#menuTargetId;
     const color = selected ? SELECT_COLOR : hover ? '#3b82f6' : '#2b6cb0';
@@ -1135,7 +1147,7 @@ export class CadEngine {
         new Style({
           geometry: feature.get('anchor') as Point,
           text: new TextStyle({
-            text: rec.text ?? '',
+            text: content,
             font: textFont(p.height, resolution),
             textAlign: place.textAlign,
             textBaseline: place.textBaseline,
@@ -1790,6 +1802,7 @@ export class CadEngine {
   #replaceWorking(records: readonly ElementRecord[]): void {
     this.#workingSource.clear();
     this.#textSource.clear();
+    this.#blockExtras.clear();
     this.#records.clear();
     this.#approx.clear();
     this.#addWorking(records);
@@ -1812,11 +1825,17 @@ export class CadEngine {
       else this.#approx.delete(rec.id);
       const old = this.#workingSource.getFeatureById(rec.id) ?? this.#textSource.getFeatureById(rec.id);
       if (old) (this.#textSource.hasFeature(old as Feature) ? this.#textSource : this.#workingSource).removeFeature(old as Feature);
-      const feature = toFeature(rec, tolerance, this.#webgl);
+      this.#removeBlockExtras(rec.id);
+      const block = rec.kind === 'insert' ? this.#blockFeatures(rec, tolerance) : null;
+      const feature = block ? block.main : toFeature(rec, tolerance, this.#webgl);
       if (!feature) continue;
       feature.setId(rec.id);
       this.#records.set(rec.id, rec);
       (rec.kind === 'text' ? texts : features).push(feature);
+      if (block && block.texts.length > 0) {
+        this.#blockExtras.set(rec.id, block.texts);
+        texts.push(...block.texts);
+      }
     }
     // One batched add: OpenLayers rebuilds its spatial index once instead of per feature.
     this.#workingSource.addFeatures(features);
@@ -1829,9 +1848,87 @@ export class CadEngine {
       if (f) this.#workingSource.removeFeature(f as Feature);
       const t = this.#textSource.getFeatureById(id);
       if (t) this.#textSource.removeFeature(t as Feature);
+      this.#removeBlockExtras(id);
       this.#records.delete(id);
       this.#approx.delete(id);
     }
+  }
+
+  // ---------------------------------------------------------------------------- blocks (block-management spec §4)
+
+  /**
+   * A block reference drawn as its block: the definition's lines, curves and points placed by the
+   * reference's transform, and its texts on the text layer. Until the definition has arrived, a
+   * small marker at the insertion point.
+   */
+  #blockFeatures(rec: ElementRecord, tolerance: number): { main: Feature; texts: Feature[] } | null {
+    if (!rec.blockId || !rec.transform || rec.transform.length !== 6) return null;
+    const def = this.#blockDefs.get(rec.blockId);
+    if (!def) {
+      this.#wantBlockDefinition(rec.blockId);
+      return null;
+    }
+    const placed = placeBlock(def, rec.transform, tolerance);
+    // Points inside a block: a short cross, so they stay visible and pickable as lines.
+    const d = tolerance * 4;
+    const paths = [...placed.paths, ...placed.points.flatMap(([x, y]) => [[[x - d, y], [x + d, y]], [[x, y - d], [x, y + d]]] as Array<Array<[number, number]>>)];
+    const main = new Feature(paths.length > 0 ? new MultiLineString(paths) : new Point(rec.coords[0] ? [rec.coords[0][0]!, rec.coords[0][1]!] : [0, 0]));
+    main.set('elementId', rec.id);
+    main.set('version', rec.version);
+    main.set('kind', rec.kind);
+    const texts = placed.texts.map((t, i) => {
+      const p = textParams(t.params);
+      const box = textCorners(t.anchor, t.text, p);
+      const f = new Feature(new Polygon([[...box, box[0]!]]));
+      f.setId(`${rec.id}#t${i}`);
+      f.set('elementId', rec.id);
+      f.set('anchor', new Point(t.anchor));
+      f.set('blockText', { text: t.text, params: t.params });
+      return f;
+    });
+    return { main, texts };
+  }
+
+  #removeBlockExtras(id: string): void {
+    const extras = this.#blockExtras.get(id);
+    if (!extras) return;
+    for (const f of extras) if (this.#textSource.hasFeature(f)) this.#textSource.removeFeature(f);
+    this.#blockExtras.delete(id);
+  }
+
+  /** Definitions are fetched in one batch shortly after they are first needed. */
+  #wantBlockDefinition(id: string): void {
+    if (this.#blockDefs.has(id) || this.#blockDefsWanted.has(id) || this.#blockDefsMissing.has(id)) return;
+    this.#blockDefsWanted.add(id);
+    this.#blockDefsTimer ??= setTimeout(() => void this.#loadBlockDefinitions(), 30);
+  }
+
+  async #loadBlockDefinitions(): Promise<void> {
+    this.#blockDefsTimer = null;
+    const store = this.#store;
+    const ids = [...this.#blockDefsWanted].filter((id) => !this.#blockDefs.has(id));
+    if (ids.length === 0 || !isWorkingSetSource(store) || !store.blockDefinitions) return;
+    try {
+      for (const def of await store.blockDefinitions(ids)) this.#blockDefs.set(def.id, def);
+      for (const id of ids) if (!this.#blockDefs.has(id)) this.#blockDefsMissing.add(id);
+    } catch (err) {
+      console.warn('[wcad] block definitions could not be loaded:', err);
+      return;
+    } finally {
+      for (const id of ids) this.#blockDefsWanted.delete(id);
+    }
+    // Redraw the references that waited for these definitions.
+    const loaded = new Set(ids.filter((id) => this.#blockDefs.has(id)));
+    const waiting = [...this.#records.values()].filter((r) => r.kind === 'insert' && r.blockId && loaded.has(r.blockId));
+    if (waiting.length > 0) {
+      this.#addWorking(waiting);
+      this.#afterWorkingChange();
+    }
+  }
+
+  /** A loaded block definition's name, for Properties. */
+  blockName(blockId: string | undefined): string | null {
+    return blockId ? (this.#blockDefs.get(blockId)?.name ?? null) : null;
   }
 
   // ---------------------------------------------------------------------------- cells (spec S–U)
@@ -1949,7 +2046,6 @@ export class CadEngine {
       y: c.y,
       tooMany: r.truncated,
       ids: r.elements.map((e) => e.id),
-      hasInstances: r.elements.some((e) => e.kind === 'insert'),
     });
     if (!r.truncated && r.elements.length > 0) this.#addWorking(r.elements, lod > 0);
   }
@@ -2020,7 +2116,7 @@ export class CadEngine {
     const tolerance = this.#displayTolerance();
     if (this.#toleranceAtLoad === 0 || tolerance >= this.#toleranceAtLoad / 2) return;
     // Under WebGL circles are rings drawn for a zoom too.
-    const arcs = [...this.#records.values()].filter((r) => r.kind === 'arc' || (this.#webgl && r.kind === 'circle'));
+    const arcs = [...this.#records.values()].filter((r) => r.kind === 'arc' || r.kind === 'insert' || (this.#webgl && r.kind === 'circle'));
     if (arcs.length > 0) this.#addWorking(arcs);
     this.#toleranceAtLoad = tolerance;
   }
@@ -2227,7 +2323,8 @@ function toFeature(rec: ElementRecord, tolerance: number, ring = false): Feature
     const box = textCorners(anchor, rec.text ?? '', textParams(rec.params));
     feature = new Feature(new Polygon([[...box, box[0]!]]));
     feature.set('anchor', new Point(anchor));
-  } else if (rec.kind === 'point') {
+  } else if (rec.kind === 'point' || (rec.kind === 'insert' && xy[0])) {
+    // A block reference whose definition has not arrived yet: its insertion point.
     feature = new Feature(new Point(xy[0]!));
   } else if (rec.kind === 'polygon') {
     feature = new Feature(new Polygon([xy]));

@@ -19,7 +19,7 @@ import { SettledLoader, mayRequestTiles } from '../src/map/loadRules.ts';
 // 102.4 km square pyramid: z0 tile 102.4 km, 512 px → 200 m/px at z0.
 const scheme = createTileScheme('EPSG:7801', [0, 0, 102_400, 102_400], { padding: 0 });
 const held = (cells: Array<Partial<HeldCell> & { z: number; x: number; y: number }>) =>
-  new Map(cells.map((c) => [cellKeyOf(c), { tooMany: false, ids: [], hasInstances: false, ...c } as HeldCell]));
+  new Map(cells.map((c) => [cellKeyOf(c), { tooMany: false, ids: [], ...c } as HeldCell]));
 
 describe('cell grid (performance spec S)', () => {
   it('cells are one zoom coarser than the view; LOD keeps the error under half a pixel', () => {
@@ -60,17 +60,17 @@ describe('cell grid (performance spec S)', () => {
     expect(cellsToDrop(scheme, h, keep).sort()).toEqual(['4/0/0', '4/2/2']);
   });
 
-  it('a tile is drawn by cells only inside a cell with its objects and no block references (spec T)', () => {
+  it('a tile is drawn by cells inside a cell with its objects — block references included (spec T)', () => {
     const h = held([
       { z: 4, x: 1, y: 1 },
-      { z: 4, x: 2, y: 2, hasInstances: true },
+      { z: 4, x: 2, y: 2 }, // with block references: the editable copy draws them (block-management spec §4)
       { z: 4, x: 3, y: 3, tooMany: true },
     ]);
     expect(tileDrawnByCells(h, { z: 6, x: 4, y: 5 })).toBe(true);
-    expect(tileDrawnByCells(h, { z: 6, x: 8, y: 8 })).toBe(false);
+    expect(tileDrawnByCells(h, { z: 6, x: 8, y: 8 })).toBe(true);
     expect(tileDrawnByCells(h, { z: 6, x: 12, y: 12 })).toBe(false);
     expect(tileDrawnByCells(h, { z: 3, x: 0, y: 0 })).toBe(false); // coarser than every cell
-    expect(tileMaskKey(h)).toBe('4/1/1');
+    expect(tileMaskKey(h)).toBe('4/1/1,4/2/2');
     expect(heldArea(scheme, h)).toEqual([6_400, 83_200, 19_200, 96_000]); // 4/1/1 and 4/2/2; not the too-many cell
   });
 });

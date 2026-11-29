@@ -26,6 +26,10 @@ export function PropertiesPanel(props: {
   attributesVisible?: boolean;
   /** False for read-only roles. */
   editable?: boolean;
+  /** A block reference's block name and ATTRIB values (null when not visible to this role). */
+  block?: { name: string | null; attributes: ReadonlyArray<{ tag: string; value: string }> | null } | null;
+  /** Owners only see ATTRIB values (block-management spec §5). */
+  blockAttributesVisible?: boolean;
 }) {
   const attributesVisible = props.attributesVisible ?? true;
   const editable = props.editable ?? true;
@@ -79,6 +83,7 @@ export function PropertiesPanel(props: {
       </dl>
 
       {element.kind === 'text' && <TextSection element={element} editable={editable} onSave={props.onSaveText} />}
+      {element.kind === 'insert' && <BlockSection element={element} block={props.block ?? null} attributesVisible={props.blockAttributesVisible ?? false} />}
 
       {element.params && element.kind !== 'text' && (
         <>
@@ -204,3 +209,61 @@ function TextSection(props: {
     </>
   );
 }
+
+/**
+ * A block reference (block-management spec §6): its block, insertion point, rotation and scales,
+ * and — for Owners only — its ATTRIB values, apart from the attribute JSON.
+ */
+function BlockSection(props: {
+  element: ElementRecord;
+  block: { name: string | null; attributes: ReadonlyArray<{ tag: string; value: string }> | null } | null;
+  attributesVisible: boolean;
+}) {
+  const ref = (props.element.blockRef ?? {}) as Record<string, unknown>;
+  const num = (k: string, d: number) => (typeof ref[k] === 'number' ? (ref[k] as number) : d);
+  const p = props.element.coords[0] ?? [];
+  const grid = ref['minsert'] as { row: number; column: number } | undefined;
+  return (
+    <>
+      <h3>Block</h3>
+      <dl>
+        <dt>Block</dt>
+        <dd>{props.block?.name ?? '…'}</dd>
+        <dt>Insertion point</dt>
+        <dd>{[p[0], p[1], p[2] ?? 0].map((v) => (v ?? 0).toPrecision(12)).join('   ')}</dd>
+        <dt>Rotation</dt>
+        <dd>{num('rotation', 0).toFixed(4)}°</dd>
+        <dt>Scale X / Y / Z</dt>
+        <dd>
+          {num('xscale', 1)} / {num('yscale', 1)} / {num('zscale', 1)}
+        </dd>
+        {grid && (
+          <>
+            <dt>Grid copy</dt>
+            <dd>
+              row {grid.row + 1}, column {grid.column + 1}
+            </dd>
+          </>
+        )}
+      </dl>
+      <h3>Block attributes</h3>
+      {!props.attributesVisible ? (
+        <p className="muted-note">Block attribute values are visible to project owners only.</p>
+      ) : props.block?.attributes && props.block.attributes.length > 0 ? (
+        <table className="params block-attrs">
+          <tbody>
+            {props.block.attributes.map((a, i) => (
+              <tr key={`${a.tag}-${i}`}>
+                <td>{a.tag}</td>
+                <td>{a.value}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <p className="muted-note">This block reference has no attribute values.</p>
+      )}
+    </>
+  );
+}
+

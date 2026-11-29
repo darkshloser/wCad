@@ -38,7 +38,7 @@ describe('tile query construction', () => {
     const points = sql.slice(sql.indexOf('points AS ('), sql.indexOf('combined AS ('));
     expect(points).toContain('e.kind = 1');
     expect(points).toContain('e.bbox_diag < $10');
-    expect(points).toContain('DISTINCT ON (floor(ST_X(e.geom) / $13), floor(ST_Y(e.geom) / $13))');
+    expect(points).toContain('DISTINCT ON (e.kind, floor(ST_X(e.geom) / $13), floor(ST_Y(e.geom) / $13))');
     expect(points).toContain('ORDER BY d.h');
     expect(points).toContain('LIMIT $11');
     expect(sql).toMatch(/UNION ALL\s+SELECT \* FROM points/);
@@ -46,7 +46,7 @@ describe('tile query construction', () => {
 
   it('never puts texts into tiles (text spec §1)', () => {
     const { sql } = buildTileQuery(base);
-    const picked = sql.slice(sql.indexOf('picked AS ('), sql.indexOf('instanced AS ('));
+    const picked = sql.slice(sql.indexOf('picked AS ('), sql.indexOf('points AS ('));
     expect(picked).toContain('e.kind <> 7');
   });
 
@@ -83,36 +83,20 @@ describe('tile query construction', () => {
     expect(clipAt).toBeGreaterThan(limitAt);
   });
 
-  it('expands block instances rather than rendering their insertion points', () => {
+  it('draws block references as one marker, never their shape (block-management spec §4)', () => {
     const { sql } = buildTileQuery(base);
-    // Principle P5: one row per placement in the table, geometry resolved at read time. Without
-    // this branch an instanced drawing renders as a field of bare points.
-    expect(sql).toContain('ST_Affine');
-    expect(sql).toContain('block_definitions');
-    expect(sql).toContain('e.transform[1]');
+    // No per-reference geometry work in the database: the editable copy draws the block's shape.
+    expect(sql).not.toContain('ST_Affine');
+    expect(sql).not.toContain('block_definitions');
+    const points = sql.slice(sql.indexOf('points AS ('), sql.indexOf('combined AS ('));
+    expect(points).toContain('e.kind = 8');
+    expect(points).toContain('DISTINCT ON (e.kind,');
   });
 
-  it('splits instanced and plain rows so neither is counted twice', () => {
+  it('a block reference is in exactly one branch', () => {
     const { sql } = buildTileQuery(base);
-    // A row belongs to exactly one branch, or it appears twice in the tile.
-    expect(sql).toContain('e.block_id IS NULL');
-    expect(sql).toContain('e.block_id IS NOT NULL');
-  });
-
-  it('matches instances on their transformed extent, not their insertion point', () => {
-    const { sql } = buildTileQuery(base);
-    // A symbol placed just outside the tile can still overlap it; filtering on the point alone
-    // would clip symbols along every tile boundary.
-    expect(sql).toContain('e.bbox && b.geom');
-  });
-
-  it('applies the transform in PostGIS ST_Affine argument order', () => {
-    const { sql } = buildTileQuery(base);
-    // Stored as [a, b, d, e, xoff, yoff] precisely so no reordering happens here; a permuted
-    // transform still renders, just in the wrong place, which is the worst kind of wrong.
-    const affine = sql.slice(sql.indexOf('ST_Affine'), sql.indexOf('ST_Affine') + 240);
-    const order = [...affine.matchAll(/e\.transform\[(\d)\]/g)].map((m) => Number(m[1]));
-    expect(order).toEqual([1, 2, 3, 4, 5, 6]);
+    const picked = sql.slice(sql.indexOf('picked AS ('), sql.indexOf('points AS ('));
+    expect(picked).toContain('e.kind <> 8');
   });
 
   it('uses the precomputed bbox_diag rather than a per-row function call', () => {

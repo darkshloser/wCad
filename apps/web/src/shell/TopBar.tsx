@@ -29,6 +29,8 @@ export function TopBar(props: {
   /** Shown to people who may edit (import spec §1.1). */
   onImport?: () => void;
   onImports: () => void;
+  /** Opens the Blocks side panel (block-management spec §6). */
+  onBlocks?: () => void;
   /** A running import or undo, shown as a chip that opens the Imports panel. */
   importChip?: string | null;
 }) {
@@ -68,6 +70,11 @@ export function TopBar(props: {
         // One Import for every format (import spec §8): DXF, CSV/TXT points, later others.
         <button className="topbar-import" onClick={props.onImport} title="Import DXF or CSV/TXT points into this project">
           Import
+        </button>
+      )}
+      {props.onBlocks && (
+        <button className="topbar-import" onClick={props.onBlocks} title="The project's block definitions">
+          Blocks
         </button>
       )}
       {props.importChip && (

@@ -76,7 +76,7 @@ export class PostgresStore implements GeometryStore {
   async getExact(ids: readonly string[]): Promise<ElementRecord[]> {
     if (ids.length === 0) return [];
     const { rows } = await this.#pool.query(
-      `SELECT id::text, project_id::text, layer_id::text, kind, srid, params, text, version,
+      `SELECT id::text, project_id::text, layer_id::text, kind, srid, params, text, block_id::text AS block_id, transform, block_ref, version,
               encode(ST_AsEWKB(geom), 'hex') AS geom_hex,
               z_values,
               (CASE WHEN kind = 7 THEN bbox ELSE Box2D(geom) END)::text AS bbox_text
@@ -90,7 +90,7 @@ export class PostgresStore implements GeometryStore {
   async queryBBox(projectId: string, bbox: BBox, opts: QueryOptions = {}): Promise<ElementRecord[]> {
     const params: unknown[] = [projectId, bbox[0], bbox[1], bbox[2], bbox[3], this.#srid];
     let sql = `
-      SELECT id::text, project_id::text, layer_id::text, kind, srid, params, text, version,
+      SELECT id::text, project_id::text, layer_id::text, kind, srid, params, text, block_id::text AS block_id, transform, block_ref, version,
              encode(ST_AsEWKB(geom), 'hex') AS geom_hex,
              z_values,
              (CASE WHEN kind = 7 THEN bbox ELSE Box2D(geom) END)::text AS bbox_text
@@ -150,7 +150,7 @@ export class PostgresStore implements GeometryStore {
     const geom = opts.lod === 0 ? 'geom' : `CASE WHEN ${exact} THEN geom ELSE ${column} END`;
     const z = opts.lod === 0 ? 'z_values' : `CASE WHEN ${exact} THEN z_values ELSE NULL END`;
     const { rows } = await this.#pool.query(
-      `SELECT id::text, project_id::text, layer_id::text, kind, srid, params, text, version,
+      `SELECT id::text, project_id::text, layer_id::text, kind, srid, params, text, block_id::text AS block_id, transform, block_ref, version,
               encode(ST_AsEWKB(${geom}), 'hex') AS geom_hex, ${z} AS z_values, (CASE WHEN kind = 7 THEN bbox ELSE Box2D(geom) END)::text AS bbox_text
          FROM elements WHERE ${where}`,
       params,
@@ -176,7 +176,7 @@ export class PostgresStore implements GeometryStore {
     );
     if ((counted.rows[0]?.n ?? 0) > limit) return { truncated: true, elements: [] };
     const { rows } = await this.#pool.query(
-      `SELECT id::text, project_id::text, layer_id::text, kind, srid, params, text, version,
+      `SELECT id::text, project_id::text, layer_id::text, kind, srid, params, text, block_id::text AS block_id, transform, block_ref, version,
               encode(ST_AsEWKB(geom), 'hex') AS geom_hex, z_values, (CASE WHEN kind = 7 THEN bbox ELSE Box2D(geom) END)::text AS bbox_text
          FROM elements WHERE ${where}`,
       params,
@@ -638,6 +638,10 @@ function rowToRecord(row: Record<string, unknown>): ElementRecord {
     coords,
     params: (row['params'] as Record<string, number> | null) ?? undefined,
     ...(typeof row['text'] === 'string' ? { text: row['text'] as string } : {}),
+    ...(row['block_id'] != null && Array.isArray(row['transform']) && (row['transform'] as unknown[]).length === 6
+      ? { blockId: String(row['block_id']), transform: (row['transform'] as unknown[]).map(Number) }
+      : {}),
+    ...(row['block_ref'] && typeof row['block_ref'] === 'object' ? { blockRef: row['block_ref'] as Record<string, unknown> } : {}),
     metadata: undefined, // fetched lazily; never on the render path
     version: row['version'] as number,
     bbox,

@@ -7,6 +7,7 @@
 
 import type { BBox } from '@wcad/geo-core';
 import type { ElementRecord } from '@wcad/store-contract';
+import type { BlockDefinitionData } from './blockDraw.ts';
 
 /** Load statistics shown in the status bar (performance spec §1). */
 export interface LoadStats {
@@ -44,6 +45,8 @@ export interface WorkingSetSource {
    * One cell of the editable copy (performance spec S): tile z/x/y of the project's pyramid, at
    * least as new as edit counter `v`, for tile epoch `e`. Resolves null when `signal` aborted it.
    */
+  /** Exact block definitions by id, for drawing references (block-management spec §4). */
+  blockDefinitions?(ids: readonly string[]): Promise<BlockDefinitionData[]>;
   cell?(
     z: number,
     x: number,

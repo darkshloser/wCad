@@ -92,6 +92,14 @@ export interface ImportAnalysis {
   readonly layers: ReadonlyArray<{ name: string; objects: number; action: 'merge' | 'new'; projectLayer: string }>;
   readonly extent: BBox | null;
   readonly attributes: { readonly objects: number; readonly fields: readonly string[] };
+  /** Block-management spec §3: blocks inside blocks (not supported), MINSERT grids, ATTRIB values. */
+  readonly blocks?: {
+    readonly nestedDefinitions: number;
+    readonly nestedReferences: number;
+    readonly minserts: number;
+    readonly minsertCopies: number;
+    readonly attributeValues: number;
+  };
   readonly scanSeconds: number;
 }
 
@@ -125,6 +133,10 @@ export interface ImportReport {
   readonly duplicates?: number;
   readonly duplicateMode?: 'keep-all' | 'keep-first' | 'skip-all';
   readonly layer?: string;
+  readonly nestedBlocks?: { readonly definitions: number; readonly references: number };
+  readonly minserts?: number;
+  readonly minsertCopies?: number;
+  readonly withBlockAttributes?: number;
   readonly imported?: number;
   readonly seen?: number;
   readonly unsupported?: Readonly<Record<string, number>>;
@@ -166,6 +178,24 @@ export interface ImportInfo {
   readonly undoneAt: string | null;
   readonly progress: { readonly stage: string | null; readonly done: number; readonly total: number };
   readonly format: 'dxf' | 'csv';
+}
+
+/** A block definition in the Blocks panel (block-management spec §6). */
+export interface BlockSummary {
+  readonly id: string;
+  readonly name: string;
+  readonly references: number;
+  readonly entityCount: number;
+  /** Imported before exact definitions were kept: outline only. */
+  readonly incomplete: boolean;
+  readonly attributeTags: readonly string[];
+}
+
+/** One ATTRIB value of a block reference (spec §2.2). */
+export interface BlockAttribute {
+  readonly tag: string;
+  readonly value: string;
+  readonly invisible?: boolean;
 }
 
 export interface Me {
@@ -225,6 +255,11 @@ export class Api {
     return res.blob();
   };
   cancelImport = (projectId: string, importId: string) => this.post<{ status: string }>(`/projects/${projectId}/imports/${importId}/cancel`, {});
+  /** The project's block definitions with reference counts (block-management spec §6). */
+  blocks = async (projectId: string) => (await this.get<{ blocks: BlockSummary[] }>(`/projects/${projectId}/blocks`)).blocks;
+  /** A block reference's ATTRIB values — Owners only (spec §5). */
+  blockAttributes = async (projectId: string, elementId: string) =>
+    (await this.get<{ attributes: BlockAttribute[] }>(`/projects/${projectId}/elements/${elementId}/block-attributes`)).attributes;
   undoPreview = (projectId: string, importId: string) =>
     this.get<{ objects: number; edited: number }>(`/projects/${projectId}/imports/${importId}/undo-preview`);
   undoImport = (projectId: string, importId: string, keepEdited: boolean) =>

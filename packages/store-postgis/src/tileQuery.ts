@@ -25,6 +25,8 @@ import { LOD_COLUMNS, type LodLevel, MVT_EXTENT, minFeatureSize } from '@wcad/ti
 const POINT_KIND = 1;
 /** Texts are never in tiles (knowledge/text-spec.md §1): the editable copy draws them. */
 const TEXT_KIND = 7;
+/** Block references: one marker in tiles (block-management spec §4). */
+const INSERT_KIND = 8;
 
 export interface TileQueryOptions {
   readonly projectId: string;
@@ -90,33 +92,9 @@ export function buildTileQuery(opts: TileQueryOptions): SqlQuery {
         AND e.deleted_at IS NULL
         AND e.block_id IS NULL
         AND e.kind <> ${TEXT_KIND}
+        AND e.kind <> ${INSERT_KIND}
         AND e.${column} IS NOT NULL
         AND e.${column} && b.geom
-        AND e.bbox_diag >= $10
-      ORDER BY e.bbox_diag DESC, e.id ASC
-      LIMIT $11
-    ),
-    instanced AS (
-      SELECT
-        e.id::text AS id,
-        e.kind AS kind,
-        e.style_id AS style_id,
-        ST_Affine(
-          bd.geometry,
-          e.transform[1], e.transform[2],
-          e.transform[3], e.transform[4],
-          e.transform[5], e.transform[6]
-        ) AS raw_geom
-      FROM elements e
-      JOIN block_definitions bd ON bd.id = e.block_id
-      CROSS JOIN bounds b
-      WHERE e.project_id = $8
-        AND e.layer_id = $9
-        AND e.deleted_at IS NULL
-        AND e.block_id IS NOT NULL
-        AND bd.geometry IS NOT NULL
-        AND e.transform IS NOT NULL
-        AND e.bbox && b.geom
         AND e.bbox_diag >= $10
       ORDER BY e.bbox_diag DESC, e.id ASC
       LIMIT $11
@@ -126,34 +104,34 @@ export function buildTileQuery(opts: TileQueryOptions): SqlQuery {
     -- branch (performance spec W): one point per 2-pixel cell — more would land on the same dot —
     -- then, above the cap, an even sample ordered by a hash of the id, so a dense area thins out
     -- uniformly instead of keeping whichever points were imported first.
+    -- Points and block references (block-management spec §1, §4). Points have no size, so the
+    -- size cull above would drop them at every zoom; a block reference is drawn in tiles as one
+    -- marker at its insertion point, never as the block's shape (the editable copy draws that).
+    -- Both are drawn at a fixed few pixels: one per kind per 2-pixel cell (performance spec W),
+    -- then, above the cap, an even sample ordered by a hash of the id.
     points AS (
       SELECT d.id, d.kind, d.style_id, d.raw_geom
       FROM (
-        SELECT DISTINCT ON (floor(ST_X(e.geom) / $13), floor(ST_Y(e.geom) / $13))
+        SELECT DISTINCT ON (e.kind, floor(ST_X(e.geom) / $13), floor(ST_Y(e.geom) / $13))
           e.id::text AS id,
           e.kind AS kind,
           e.style_id AS style_id,
-          e.${column} AS raw_geom,
+          e.geom AS raw_geom,
           hashint8(e.id) AS h
         FROM elements e
         CROSS JOIN bounds b
         WHERE e.project_id = $8
           AND e.layer_id = $9
           AND e.deleted_at IS NULL
-          AND e.block_id IS NULL
-          AND e.kind = ${POINT_KIND}
-          AND e.${column} IS NOT NULL
-          AND e.${column} && b.geom
-          AND e.bbox_diag < $10
-        ORDER BY floor(ST_X(e.geom) / $13), floor(ST_Y(e.geom) / $13), hashint8(e.id)
+          AND (e.kind = ${INSERT_KIND} OR (e.kind = ${POINT_KIND} AND e.block_id IS NULL AND e.bbox_diag < $10))
+          AND e.geom && b.geom
+        ORDER BY e.kind, floor(ST_X(e.geom) / $13), floor(ST_Y(e.geom) / $13), hashint8(e.id)
       ) d
       ORDER BY d.h
       LIMIT $11
     ),
     combined AS (
       SELECT * FROM picked
-      UNION ALL
-      SELECT * FROM instanced
       UNION ALL
       SELECT * FROM points
     ),

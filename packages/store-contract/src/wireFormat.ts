@@ -23,6 +23,7 @@ import { codeToKind, kindToCode } from './kinds.ts';
  *            | f64×4 bbox | u32 nCoords | f64×(2|3)×nCoords
  *            | [u8 nParams | nParams × (u8 key | [str name when key=255] | f64 value)]
  *            | [str text]   (text-spec §6; data without bit2 reads as before)
+ *            | [str blockId | f64×6 transform]   (bit3: a block reference, block-management spec §4)
  *   str      u16 byteLength | UTF-8 bytes
  */
 
@@ -36,7 +37,7 @@ const MAGIC = [0x57, 0x43, 0x45, 0x31]; // 'WCE1'
 const PARAM_KEYS = ['cx', 'cy', 'r', 'startAngle', 'endAngle', 'ccw', 'rx', 'ry', 'rotation', 'height', 'widthFactor', 'halign', 'valign'] as const;
 
 /** Version of the element format, part of cell addresses so cached cells of an older one are not reused. */
-export const ELEMENTS_FORMAT_VERSION = 2;
+export const ELEMENTS_FORMAT_VERSION = 3;
 const CUSTOM_KEY = 255;
 
 export interface ElementBatch {
@@ -84,7 +85,8 @@ export function encodeElements(batch: ElementBatch): Uint8Array {
     dv.setUint8(o, kindToCode(el.kind));
     o += 1;
     const hasText = typeof el.text === 'string';
-    dv.setUint8(o, (hasZ ? 1 : 0) | (params.length > 0 ? 2 : 0) | (hasText ? 4 : 0));
+    const isRef = typeof el.blockId === 'string' && el.transform?.length === 6;
+    dv.setUint8(o, (hasZ ? 1 : 0) | (params.length > 0 ? 2 : 0) | (hasText ? 4 : 0) | (isRef ? 8 : 0));
     o += 1;
     dv.setUint32(o, el.version, true);
     o += 4;
@@ -115,6 +117,13 @@ export function encodeElements(batch: ElementBatch): Uint8Array {
       }
     }
     if (typeof el.text === 'string') str(el.text);
+    if (typeof el.blockId === 'string' && el.transform?.length === 6) {
+      str(el.blockId);
+      const t = new Uint8Array(48);
+      const tv = new DataView(t.buffer);
+      el.transform.forEach((v, i) => tv.setFloat64(i * 8, v, true));
+      out(t);
+    }
   }
 
   const result = new Uint8Array(size);
@@ -195,6 +204,12 @@ export function decodeElements(input: ArrayBuffer | Uint8Array): ElementBatch {
       }
     }
     const text = flags & 4 ? str() : undefined;
+    let blockId: string | undefined;
+    let transform: number[] | undefined;
+    if (flags & 8) {
+      blockId = str();
+      transform = [f64(), f64(), f64(), f64(), f64(), f64()];
+    }
     elements[n] = {
       id,
       projectId: '',
@@ -204,6 +219,7 @@ export function decodeElements(input: ArrayBuffer | Uint8Array): ElementBatch {
       coords,
       ...(params ? { params } : {}),
       ...(text !== undefined ? { text } : {}),
+      ...(blockId !== undefined ? { blockId, transform } : {}),
       version,
       bbox,
     };

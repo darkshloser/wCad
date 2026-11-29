@@ -61,6 +61,13 @@ this spec is updated first.
   last user-Owner is refused; ownership is handed over by first making someone else an Owner.
 - Only Owners (and system administrators) add, change or remove members.
 
+## 3.1 Block attributes (block-management spec §5, agreed 2026-11-28)
+
+- A block reference's ATTRIB values, and a block definition's attribute prompts and default values,
+  are visible to the project's **Owners only** (not Editors, Viewers or Geometry viewers). The
+  database enforces it: those columns are not readable by `wcad_app`; definer functions check the
+  Owner role and audit each read.
+
 ## 4. Enforcement — three layers
 
 1. **Screens** hide what the user may not do (drawing tools for viewers, attributes for geometry

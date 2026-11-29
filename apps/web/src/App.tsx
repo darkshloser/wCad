@@ -32,9 +32,10 @@ import { MembersPanel } from './shell/MembersPanel.tsx';
 import { ImportDialog } from './shell/ImportDialog.tsx';
 import { TextPlacer, rememberTextHeight } from './components/TextPlacer.tsx';
 import { ImportsPanel } from './shell/ImportsPanel.tsx';
+import { BlocksPanel } from './shell/BlocksPanel.tsx';
 import { STATUS_LABEL, isActive, progressPercent } from './import/importRules.ts';
 import { fitExtent, isZoomExtentsCommand, parseSavedView, savedViewKey } from './map/viewFit.ts';
-import { type Api, type Me, type ProjectDetail, apiTimings } from './auth/api.ts';
+import { type Api, type BlockAttribute, type Me, type ProjectDetail, apiTimings } from './auth/api.ts';
 import type { AuthSession } from './auth/oidc.ts';
 import { RemoteStore } from './auth/RemoteStore.ts';
 
@@ -93,7 +94,12 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
   const canSeeAttributes = perms.includes('view_attributes');
   const canManage = perms.includes('manage');
   const canSeeGeometry = perms.includes('view_geometry');
+  // Owner: the only role with "delete"; only Owners see block ATTRIB values (block-management spec §5).
+  const isOwner = perms.includes('delete');
   const [membersOpen, setMembersOpen] = useState(false);
+  const [blocksOpen, setBlocksOpen] = useState(false);
+  // A selected block reference's name and (Owners only) ATTRIB values, for Properties.
+  const [blockInfo, setBlockInfo] = useState<{ id: string; name: string | null; attributes: BlockAttribute[] | null } | null>(null);
   // Import into the current project (knowledge/import-into-project-spec.md).
   const [importOpen, setImportOpen] = useState<{ file: File | null } | null>(null);
   const [importsOpen, setImportsOpen] = useState(false);
@@ -373,10 +379,17 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
     const [rec] = await store.getExact([id]);
     // A Geometry viewer never requests attributes; the server would refuse anyway.
     const metadata = rec && canSeeAttributes ? await store.getMetadata(rec.id) : undefined;
+    // A block reference: its block's name, and its ATTRIB values for Owners only (spec §5, §6).
+    let block: { id: string; name: string | null; attributes: BlockAttribute[] | null } | null = null;
+    if (rec?.kind === 'insert') {
+      const attributes = isOwner ? await api.blockAttributes(project.id, rec.id).catch(() => null) : null;
+      block = { id: rec.id, name: engineRef.current?.blockName(rec.blockId) ?? null, attributes };
+    }
     // The store can be slower than the user: only the latest request may fill the panel.
     if (propertiesRequest.current !== id) return;
+    setBlockInfo(block);
     setProperties(rec ? { ...rec, metadata: metadata ?? {} } : null);
-  }, [canSeeAttributes]);
+  }, [canSeeAttributes, isOwner, api, project.id]);
 
   const saveMetadata = useCallback(async (id: string, metadata: Record<string, unknown>) => {
     const store = storeRef.current;
@@ -412,6 +425,7 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
         me={me}
         onSwitchProject={onSwitchProject}
         onMembers={() => setMembersOpen(true)}
+        onBlocks={() => setBlocksOpen((o) => !o)}
         // Sign-out deletes every cell kept on this device (performance spec V).
         onSignOut={() => void forgetLocalCells(me.id).finally(() => session.logout())}
         onExportMyData={async () => {
@@ -512,7 +526,10 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
           }}
           attributesVisible={canSeeAttributes}
           editable={canEdit}
+          block={blockInfo && properties && blockInfo.id === properties.id ? blockInfo : null}
+          blockAttributesVisible={isOwner}
         />
+        {blocksOpen && <BlocksPanel api={api} project={project} onClose={() => setBlocksOpen(false)} />}
         {membersOpen && (
           <MembersPanel api={api} project={project} me={me} canManage={canManage} onClose={() => setMembersOpen(false)} />
         )}

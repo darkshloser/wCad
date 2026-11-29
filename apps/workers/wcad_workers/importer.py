@@ -167,10 +167,16 @@ class ImportResult:
     memory: Optional[MemoryProfile] = None
     # Project layers this import created (the rest went onto existing layers).
     layers_created: list[str] = field(default_factory=list)
+    # Blocks inside blocks (not supported, block-management spec §1): definitions affected and
+    # references left out; references that carried ATTRIB values.
+    nested_definitions: int = 0
+    nested_references: int = 0
+    with_block_attributes: int = 0
 
     @property
     def reconciles(self) -> bool:
-        return self.report.reconciles() and self.imported == self.report.mapped
+        # A MINSERT is one entity but several rows (block-management spec §3).
+        return self.report.reconciles() and self.imported == self.report.mapped + self.report.minsert_extra
 
 
 @dataclass
@@ -317,6 +323,7 @@ def import_dxf(
     seen = 0
     instances = 0
     dangling = 0
+    with_block_attributes = 0
     memory = MemoryProfile()
     batch: list[Row] = []
 
@@ -335,9 +342,12 @@ def import_dxf(
         # transaction — a batch that is about to be freed is not a leak.
         memory.record(imported)
 
+    row_index = 0
     for mapped in map_entities(source, report, with_attributes=with_attributes):
         seen = report.total
-        if report.mapped <= start_index:
+        # Rows, not entities: a MINSERT yields several (block-management spec §3).
+        row_index += 1
+        if row_index <= start_index:
             # Already committed by an earlier attempt.
             continue
         if reprojector is not None:
@@ -348,6 +358,8 @@ def import_dxf(
                 dangling += 1
             else:
                 instances += 1
+            if mapped.block_attributes:
+                with_block_attributes += 1
         batch.append(row)
         if len(batch) >= batch_size:
             flush()
@@ -375,6 +387,9 @@ def import_dxf(
         dangling_instances=dangling,
         memory=memory,
         layers_created=list(layers.created),
+        nested_definitions=blocks.nested_definitions,
+        nested_references=blocks.nested_references,
+        with_block_attributes=with_block_attributes,
     )
 
 
@@ -393,7 +408,7 @@ def _copy_batch(
     """
     columns = (
         "project_id, layer_id, kind, srid, geom, z_values, params, "
-        "geom_lod1, geom_lod2, geom_lod3, bbox, bbox_diag, metadata, block_id, transform, text"
+        "geom_lod1, geom_lod2, geom_lod3, bbox, bbox_diag, metadata, block_id, transform, text, block_ref, block_attributes"
         + (", import_id" if import_id is not None else "")
     )
     with cur.copy(f"COPY elements ({columns}) FROM STDIN") as copy:
@@ -432,6 +447,8 @@ def _copy_batch(
                     row.block_id,
                     _pg_float_array(row.transform),
                     mapped.text if mapped.kind == "text" else None,
+                    json.dumps(mapped.block_ref) if mapped.block_ref else None,
+                    json.dumps(mapped.block_attributes) if mapped.block_attributes else None,
                     *((import_id,) if import_id is not None else ()),
                 )
             )

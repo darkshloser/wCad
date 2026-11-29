@@ -10,7 +10,7 @@ import VectorTileSource from 'ol/source/VectorTile';
 import MVT from 'ol/format/MVT';
 import type VectorTile from 'ol/VectorTile';
 import type { FeatureLike } from 'ol/Feature';
-import { Fill, Stroke, Style } from 'ol/style';
+import { Fill, RegularShape, Stroke, Style } from 'ol/style';
 import CircleStyle from 'ol/style/Circle';
 import CanvasVectorTileLayerRenderer from 'ol/renderer/canvas/VectorTileLayer';
 import type { FrameState } from 'ol/Map';
@@ -234,7 +234,13 @@ const styleCache = new Map<string, Style>();
  * A million elements share a few hundred styles, so shipping style JSON per feature would
  * dominate tile size for no benefit.
  */
+/** A block reference in tiles: a small hollow diamond at its insertion point (block-management spec §1). */
+const BLOCK_MARKER = new Style({
+  image: new RegularShape({ points: 4, radius: 5, angle: 0, stroke: new Stroke({ color: 'rgba(150, 180, 220, 0.95)', width: 1.25 }) }),
+});
+
 function backdropStyle(feature: { get(key: string): unknown }): Style {
+  if (Number(feature.get('kind')) === 8) return BLOCK_MARKER;
   const key = String(feature.get('style_id') ?? 'default');
   let style = styleCache.get(key);
   if (!style) {

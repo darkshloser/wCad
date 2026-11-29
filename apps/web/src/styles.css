@@ -264,3 +264,9 @@ button.danger { background: #9b2c2c; color: #fff; border-color: #9b2c2c; }
 .text-placer .error { flex-basis: 100%; margin: 2px 0 0; color: #fc8181; font-size: 12px; }
 .properties .text-edit { display: grid; grid-template-columns: auto 1fr; gap: 6px 8px; align-items: center; font-size: 12px; }
 .properties .text-edit input, .properties .text-edit select { width: 100%; }
+
+/* ---- Blocks side panel and block properties (knowledge/block-management-spec.md §6). ---- */
+.blocks-search { width: 100%; margin: 4px 0 6px; }
+.blocks-table tr.unused td { color: var(--muted); }
+.block-flag { font-size: 11px; color: #f6ad55; }
+.properties .block-attrs td:first-child { color: var(--muted); padding-right: 8px; }

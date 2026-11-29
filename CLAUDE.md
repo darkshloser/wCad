@@ -27,6 +27,7 @@ that changed any of those.
 | Performance at scale, working copy, change log, offline sync | [knowledge/performance-and-sync-spec.md](knowledge/performance-and-sync-spec.md) |
 | Import into a project: DXF, CSV/TXT points (§8), undo, retention | [knowledge/import-into-project-spec.md](knowledge/import-into-project-spec.md) |
 | Text: import, drawing, Text tool, editing | [knowledge/text-spec.md](knowledge/text-spec.md) |
+| Block management: definitions, references, ATTRIB, rights, phases | [knowledge/block-management-spec.md](knowledge/block-management-spec.md) |
 | Architecture and principles P1–P6, guardrails G1–G4 | [docs/CAD-GIS-Web-App-Architecture.md](docs/CAD-GIS-Web-App-Architecture.md) |
 | Phases, exit criteria, budgets | [docs/IMPLEMENTATION-PLAN.md](docs/IMPLEMENTATION-PLAN.md) |
 

@@ -95,7 +95,7 @@ users. The other ports are published for development and debugging.
 
 Schema:
 - `docker/postgis/init.sql` runs once, on an empty data directory.
-- Migrations live in `docker/postgis/migrations/` (`001_block_geometry.sql`, `002_access_control.sql`, `003_repair_drawn_curves.sql`, `004_scale.sql`, `005_imports.sql`, `006_release_import_file.sql`, `007_data_extent.sql`, `008_tile_epoch.sql`, `009_csv_import.sql`, `010_text.sql`).
+- Migrations live in `docker/postgis/migrations/` (`001_block_geometry.sql`, `002_access_control.sql`, `003_repair_drawn_curves.sql`, `004_scale.sql`, `005_imports.sql`, `006_release_import_file.sql`, `007_data_extent.sql`, `008_tile_epoch.sql`, `009_csv_import.sql`, `010_text.sql`, `011_blocks.sql`).
 - Migration 004 (`knowledge/performance-and-sync-spec.md`) adds:
   - `projects.edit_seq` and `projects.changes_floor`;
   - `element_changes`, partitioned by month and maintained daily by the API;
@@ -181,6 +181,12 @@ Configured in `apps/web/vite.config.ts` (targets from `API_PROXY_TARGET`, `TILES
 - Content is stored in `elements.text` (readable by `wcad_app`, so Geometry viewers see it), and height, rotation, alignment and width factor in `params`. The stored `bbox` is the text's box.
 - The binary element format carries the content (element flag bit 2, format version 2). Cell addresses carry `&f=<format version>`, and the cell cache key and the browser's kept cells include it, so cells in an older format are never reused.
 - The browser draws texts on their own canvas layer (also when WebGL draws the rest).
+
+**Blocks** (`knowledge/block-management-spec.md`):
+- Data: `block_definitions.definition` (exact, complete; everyone) and `.attribute_defaults` (ATTDEF prompts and defaults; Owners only); `elements.block_ref` (placement, Z scale, display properties; everyone) and `.block_attributes` (ATTRIB values; Owners only). The Owner-only columns are not selectable by `wcad_app`; they are read through `app_block_attributes()` / `app_block_attribute_defaults()`, which check the Owner role (`app_is_owner()` = the "delete" permission) and audit. The attribute JSON holds no block data.
+- Tiles draw one hollow-diamond marker per block reference (no `ST_Affine` per reference any more); `TILE_RENDER_VERSION` 3.
+- The binary element format carries a reference's block id and transform (flag bit 3, format version 3). The browser fetches each definition once (`POST /api/projects/:id/block-definitions`) and draws references from it; tiles inside loaded cells are skipped also where block references are.
+- `GET /api/projects/:id/blocks` lists definitions with reference counts; `GET /api/projects/:id/elements/:eid/block-attributes` returns ATTRIB values to Owners only.
 
 ### Tiles
 1. The browser (OpenLayers) requests `/tile-service/tiles/:project/{z}/{x}/{y}.mvt` with the bearer token.

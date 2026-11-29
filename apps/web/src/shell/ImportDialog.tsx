@@ -318,6 +318,25 @@ function Options(props: { info: ImportInfo; project: ProjectDetail; onStart: (cr
         {unsupported.length > 0 ? `; ${unsupported.reduce((n, [, v]) => n + v, 0).toLocaleString('en')} of unsupported types will be listed in the report` : ''}.
       </p>
 
+      {a.blocks && (a.blocks.nestedDefinitions > 0 || a.blocks.minserts > 0 || a.blocks.attributeValues > 0) && (
+        <div className="import-note">
+          {a.blocks.nestedDefinitions > 0 && (
+            <p>
+              {a.blocks.nestedDefinitions.toLocaleString('en')} block definitions contain blocks inside blocks, which are not supported: those{' '}
+              {a.blocks.nestedReferences.toLocaleString('en')} inner blocks will not be imported.
+            </p>
+          )}
+          {a.blocks.minserts > 0 && (
+            <p>
+              {a.blocks.minserts.toLocaleString('en')} grid insertions (MINSERT) will be expanded into {a.blocks.minsertCopies.toLocaleString('en')} block references.
+            </p>
+          )}
+          {a.blocks.attributeValues > 0 && (
+            <p>{a.blocks.attributeValues.toLocaleString('en')} block attribute values will be kept with their references (visible to project owners only).</p>
+          )}
+        </div>
+      )}
+
       <h3>Coordinate system of the file</h3>
       <select aria-label="Coordinate system of the file" value={crs} onChange={(e) => setCrs(e.target.value)}>
         <option value="">Choose…</option>

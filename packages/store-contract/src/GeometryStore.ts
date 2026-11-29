@@ -31,6 +31,15 @@ export interface ElementRecord {
    * `params` (TEXT_PARAMS).
    */
   readonly text?: string | undefined;
+  /**
+   * A block reference's definition and placement (block-management spec §2.2): the definition's id
+   * and the 2D affine transform [a, b, d, e, xoff, yoff] that places it (base point, scale,
+   * rotation, insertion point).
+   */
+  readonly blockId?: string | undefined;
+  readonly transform?: readonly number[] | undefined;
+  /** Rotation, X/Y/Z scale and display properties as imported (Properties only; not on the render path). */
+  readonly blockRef?: Readonly<Record<string, unknown>> | undefined;
   /** Free-form JSON metadata. Fetched lazily, never on the render path. */
   readonly metadata?: Readonly<Record<string, unknown>> | undefined;
   readonly version: number;

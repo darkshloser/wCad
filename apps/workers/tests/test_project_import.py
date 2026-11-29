@@ -150,12 +150,14 @@ def test_a_curve_too_distorted_becomes_a_polyline_and_is_counted() -> None:
 
 def test_block_insert_rotation_and_scale_follow_the_local_frame() -> None:
     r = Reprojector("EPSG:32635", "EPSG:7801")
-    m = MappedEntity("insert", "L", [(500_000.0, 4_650_000.0)], metadata={"block": "B", "xscale": 2.0, "yscale": 2.0, "rotation": 30.0})
+    m = MappedEntity(
+        "insert", "L", [(500_000.0, 4_650_000.0)], block_name="B", block_ref={"xscale": 2.0, "yscale": 2.0, "rotation": 30.0, "zscale": 1.0}
+    )
     out = r.entity(m)
     _, scale, conv = r.local_frame(500_000.0, 4_650_000.0, 1.0)
-    assert out.metadata["xscale"] == pytest.approx(2.0 * scale)
-    assert out.metadata["rotation"] == pytest.approx(30.0 + math.degrees(conv))
-    assert out.metadata["block"] == "B"
+    assert out.block_ref["xscale"] == pytest.approx(2.0 * scale)
+    assert out.block_ref["rotation"] == pytest.approx(30.0 + math.degrees(conv))
+    assert out.block_name == "B"
 
 
 # ---------------------------------------------------------------------------------- file release

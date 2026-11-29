@@ -15,6 +15,7 @@ import {
   type QueryOptions,
   type SnapVertex,
 } from '@wcad/store-contract';
+import type { BlockDefinitionData } from '../map/blockDraw.ts';
 import { type ChangesResult, StaleProjectError, type WorkingSetResult, type WorkingSetSource } from '../map/workingSetPlan.ts';
 import { type Api, ApiError, apiTimings } from './api.ts';
 import { type CellStore, mergeDelta, storedCellKey } from './cellStore.ts';
@@ -124,6 +125,15 @@ export class RemoteStore implements GeometryStore, WorkingSetSource {
       elements,
       stats: { totalMs: performance.now() - t0, serverMs: null, dbMs: null, decodeMs: 0, bytes: 0, objects: elements.length, browserCache: true, serverCache: null },
     };
+  }
+
+  /** Exact block definitions, for drawing references (block-management spec §4). */
+  async blockDefinitions(ids: readonly string[]): Promise<BlockDefinitionData[]> {
+    const out: BlockDefinitionData[] = [];
+    for (let i = 0; i < ids.length; i += 500) {
+      out.push(...(await this.#api.post<{ definitions: BlockDefinitionData[] }>(this.#path('block-definitions'), { ids: ids.slice(i, i + 500) })).definitions);
+    }
+    return out;
   }
 
   /** Colleagues' changes after `since` inside an area (spec O). */

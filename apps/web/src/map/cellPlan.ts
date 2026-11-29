@@ -21,8 +21,6 @@ export interface HeldCell {
   /** Too many objects to edit here: the cell holds nothing and its area stays on tiles. */
   readonly tooMany: boolean;
   readonly ids: readonly string[];
-  /** Holds block references, which the editable copy draws only as a point (spec T). */
-  readonly hasInstances: boolean;
 }
 
 export const cellKeyOf = (c: TileCoord): string => `${c.z}/${c.x}/${c.y}`;
@@ -93,18 +91,19 @@ export function cellsToDrop(scheme: TileScheme, held: ReadonlyMap<string, HeldCe
 
 /**
  * Whether a backdrop tile is drawn completely by the editable copy (spec T): it lies inside a held
- * cell that has its objects (not "too many") and no block references. Cells are tiles of the same
- * pyramid, so a tile at or below a cell's zoom lies inside exactly one cell at that zoom.
+ * cell that has its objects (not "too many"). Cells are tiles of the same pyramid, so a tile at or
+ * below a cell's zoom lies inside exactly one cell at that zoom. Block references count too: the
+ * editable copy draws their shape (block-management spec §4).
  */
 export function tileDrawnByCells(held: ReadonlyMap<string, HeldCell>, tile: TileCoord): boolean {
   const c = coveringCell(held, tile);
-  return c !== null && !c.tooMany && !c.hasInstances;
+  return c !== null && !c.tooMany;
 }
 
 /** A fingerprint of the cells that hide tiles, so the tile layer refreshes only when it changes. */
 export function tileMaskKey(held: ReadonlyMap<string, HeldCell>): string {
   return [...held.values()]
-    .filter((h) => !h.tooMany && !h.hasInstances)
+    .filter((h) => !h.tooMany)
     .map(cellKeyOf)
     .sort()
     .join(',');

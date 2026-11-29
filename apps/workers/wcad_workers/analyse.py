@@ -60,11 +60,19 @@ def scan_dxf(path: str) -> dict[str, Any]:
     pending_x: Optional[float] = None
     in_wcad = False
     xdata: list[str] = []
+    # Blocks (block-management spec §3): blocks inside blocks, MINSERT grids, ATTRIB values.
+    nested_definitions = nested_references = 0
+    block_has_nested = False
+    minserts = minsert_copies = attribute_values = 0
+    insert_rows = insert_cols = 1
 
     def finish() -> None:
-        nonlocal attributes_objects, sampled
+        nonlocal attributes_objects, sampled, minserts, minsert_copies
         if current is None:
             return
+        if current == "INSERT" and (insert_rows > 1 or insert_cols > 1):
+            minserts += 1
+            minsert_copies += insert_rows * insert_cols
         types[current] += 1
         layers[layer if layer is not None else "0"] += 1
         if xdata:
@@ -85,6 +93,17 @@ def scan_dxf(path: str) -> dict[str, Any]:
                 if section == "ENTITIES":
                     finish()
                 current, layer, pending_x, in_wcad, xdata = None, None, None, False, []
+                insert_rows = insert_cols = 1
+                if section == "BLOCKS":
+                    if value == "BLOCK":
+                        block_has_nested = False
+                    elif value == "ENDBLK":
+                        nested_definitions += 1 if block_has_nested else 0
+                    elif value == "INSERT":
+                        nested_references += 1
+                        block_has_nested = True
+                elif section == "ENTITIES" and value == "ATTRIB":
+                    attribute_values += 1
                 if value == "SECTION":
                     expect_section_name = True
                 elif value == "ENDSEC":
@@ -100,6 +119,15 @@ def scan_dxf(path: str) -> dict[str, Any]:
                 continue
             if code == "8" and layer is None:
                 layer = value
+            elif current == "INSERT" and code in ("70", "71"):
+                try:
+                    n = max(1, int(value.strip()))
+                except ValueError:
+                    n = 1
+                if code == "70":
+                    insert_cols = n
+                else:
+                    insert_rows = n
             elif code in _COORD_CODES:
                 try:
                     pending_x = float(value)
@@ -131,6 +159,13 @@ def scan_dxf(path: str) -> dict[str, Any]:
         "layers": [{"name": n, "objects": c} for n, c in sorted(layers.items(), key=lambda kv: kv[0].casefold())],
         "extent": [min_x, min_y, max_x, max_y] if math.isfinite(min_x) else None,
         "attributes": {"objects": attributes_objects, "fields": list(attribute_fields)},
+        "blocks": {
+            "nestedDefinitions": nested_definitions,
+            "nestedReferences": nested_references,
+            "minserts": minserts,
+            "minsertCopies": minsert_copies,
+            "attributeValues": attribute_values,
+        },
         "scanSeconds": round(time.time() - started, 1),
     }
 

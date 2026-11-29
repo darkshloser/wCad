@@ -89,6 +89,20 @@ Last updated: 2026-11-19 (authentication).
 
 ## Recent session log
 
+- 2026-11-28: Block management, phase 1 (`knowledge/block-management-spec.md`, agreed today).
+  - Migration 011: exact definitions, ATTDEF defaults (Owners only), reference placement with
+    Z scale, ATTRIB values (Owners only); block placement moved out of the attribute JSON; older
+    definitions kept and marked incomplete.
+  - Import: exact definitions (curves, texts, layer, colour, line type, Z), ATTDEF/ATTRIB, blocks
+    inside blocks reported (pre-import check and report), MINSERT expanded.
+  - Tiles: block references as a hollow diamond. Editable copy: references drawn from their
+    definitions (texts included); the "keep tiles where blocks are" exception removed.
+  - Blocks side panel (top bar **Blocks**); Properties: Block section and Block attributes (Owners).
+  - Verified: worker tests (176), unit tests (559), API integration (40, incl. Owner-only ATTRIB and
+    the application role denied the Owner-only columns), tile query on PostGIS, engine drawing in a
+    browser page (found and fixed a repeated request for a missing definition). Not yet run:
+    Playwright `e2e/blocks.spec.ts`; import of `attributes-1m.dxf` and its timings.
+
 - 2026-11-28: Text support, first step (`knowledge/text-spec.md`, agreed today; at most 100
   characters per saved text; never in tiles).
   - Migration 010: `elements.text`; texts imported earlier are moved out of the attributes.

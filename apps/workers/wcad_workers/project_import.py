@@ -219,6 +219,12 @@ def run_project_import_job(conn: psycopg.Connection, queue: JobQueue, job: Job) 
         "curvesAsPolylines": reprojector.curves_as_polylines if reprojector else 0,
         "layersCreated": result.layers_created,
         "blocks": result.blocks,
+        # Block-management spec §1, §3: blocks inside blocks left out (not supported), MINSERT
+        # grids expanded, references with ATTRIB values.
+        "nestedBlocks": {"definitions": result.nested_definitions, "references": result.nested_references},
+        "minserts": report.minserts,
+        "minsertCopies": report.minserts + report.minsert_extra,
+        "withBlockAttributes": result.with_block_attributes,
         "instances": result.instances,
         "extent": list(import_box) if import_box else None,
         "gridChanged": (old_extent or None) != (new_extent or None),
