@@ -12,7 +12,8 @@ import { type BBox, bboxesIntersect } from '@wcad/geo-core';
 import { type ElementRecord, type GeometryStore, textCorners, textParams } from '@wcad/store-contract';
 import { type BlockDefinitionData, placeBlock } from '../rules/blockDraw.ts';
 import { isWorkingSetSource } from '../rules/workingSetPlan.ts';
-import { toFeature } from './features.ts';
+import type { PreparedCell } from '../../data/cellPrep/format.ts';
+import { preparedFeature, toFeature } from './features.ts';
 
 /**
  * The editable copy in the browser (performance spec H, P, U): the records behind it, the
@@ -74,12 +75,47 @@ export class WorkingCopy {
    */
   add(records: readonly ElementRecord[], approx = false): void {
     const tolerance = this.#deps.tolerance();
+    const webgl = this.#deps.webgl();
+    this.#addWith(records, approx, tolerance, (rec) => toFeature(rec, tolerance, webgl));
+  }
+
+  /**
+   * EXPERIMENT (data/cellPrep): like add(), with the features built from the cell's prepared
+   * display coordinates instead of from the records. Texts and block references as in add().
+   */
+  addPrepared(p: PreparedCell, records: readonly ElementRecord[], approx = false): void {
+    const tolerance = this.#deps.tolerance();
+    const webgl = this.#deps.webgl();
+    const dim = (i: number) => (p.flags[i]! & 1 ? 3 : 2);
+    this.#addWith(
+      records,
+      approx,
+      tolerance,
+      (rec, i) => preparedFeature(p, i, rec, webgl) ?? toFeature(rec, tolerance, webgl),
+      (_rec, i) => (p.exactStart[i + 1]! - p.exactStart[i]!) / dim(i),
+    );
+  }
+
+  /** What a cell is prepared for (data/cellPrep): the current tolerance, and circles as rings under WebGL. */
+  prepareOptions(): { tolerance: number; rings: boolean } {
+    return { tolerance: this.#deps.tolerance(), rings: this.#deps.webgl() };
+  }
+
+  #addWith(
+    records: readonly ElementRecord[],
+    approx: boolean,
+    tolerance: number,
+    build: (rec: ElementRecord, i: number) => Feature | null,
+    vertices: (rec: ElementRecord, i: number) => number = (rec) => rec.coords.length,
+  ): void {
     this.toleranceAtLoad = tolerance;
     const features: Feature[] = [];
     const texts: Feature[] = [];
-    for (const rec of records) {
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i]!;
       const held = this.records.get(rec.id);
-      const simplified = approx && (rec.kind === 'polyline' || rec.kind === 'polygon') && rec.coords.length > 2;
+      // Kind first: reading `coords` of a prepared record builds them (data/cellPrep/records.ts).
+      const simplified = approx && (rec.kind === 'polyline' || rec.kind === 'polygon') && vertices(rec, i) > 2;
       if (simplified && held && !this.approx.has(rec.id) && held.version >= rec.version) continue;
       if (simplified) this.approx.add(rec.id);
       else this.approx.delete(rec.id);
@@ -87,7 +123,7 @@ export class WorkingCopy {
       if (old) (this.textSource.hasFeature(old as Feature) ? this.textSource : this.source).removeFeature(old as Feature);
       this.#removeBlockExtras(rec.id);
       const block = rec.kind === 'insert' ? this.#blockFeatures(rec, tolerance) : null;
-      const feature = block ? block.main : toFeature(rec, tolerance, this.#deps.webgl());
+      const feature = block ? block.main : build(rec, i);
       if (!feature) continue;
       feature.setId(rec.id);
       this.records.set(rec.id, rec);
@@ -100,6 +136,15 @@ export class WorkingCopy {
     // One batched add: OpenLayers rebuilds its spatial index once instead of per feature.
     this.source.addFeatures(features);
     this.textSource.addFeatures(texts);
+  }
+
+  /** Lets go of everything (the map is going away). */
+  clear(): void {
+    this.source.clear(true);
+    this.textSource.clear(true);
+    this.#blockExtras.clear();
+    this.records.clear();
+    this.approx.clear();
   }
 
   remove(ids: Iterable<string>): void {

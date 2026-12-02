@@ -12,7 +12,7 @@ under row-level security (knowledge/access-control-spec.md).
 | `src/routes/projects.ts` | Projects: list, create, open, rename, delete. |
 | `src/routes/members.ts` | Members and groups. |
 | `src/routes/objects.ts` | Query, working set, exact geometry, snap, count, changes, attributes, commit. |
-| `src/routes/cells.ts` | Cells of the editable copy (performance spec S, U, X). |
+| `src/routes/cells.ts` | Cells of the editable copy (performance spec S, U, X, Z2, Z5): built in a stream, a cell being built is shared, at most 2 builds at once. |
 | `src/routes/blocks.ts` | Block list, definitions, ATTRIB values (Owners). |
 | `src/routes/gdpr.ts` | Audit log, personal-data search and erase. |
 | `src/routes/imports.ts` | Upload, analysis, start, progress, cancel, undo, file retention. |
@@ -24,5 +24,5 @@ To add a route: put it in the matching `routes/*.ts` (or a new one wired in `app
 `ctx.inProject` / `ctx.withStore` with the permission it needs; pass `READ` for read-only work.
 
 Tests: `test/*.test.ts` (unit) and `test/api.integration.test.ts` (PostGIS). Typecheck:
-`pnpm --filter @wcad/api typecheck`. On Windows the container does not reload code:
-`docker compose restart api`.
+`pnpm --filter @wcad/api typecheck`. The container runs without `--watch` and restarts after a
+crash (performance spec Z6): `docker compose restart api` after code changes.

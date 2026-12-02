@@ -10,7 +10,7 @@ FILE ?= fixtures/small.dxf
 .PHONY: help up down logs ps test test-watch test-integration typecheck lint depcruise \
         shell psql valkey seed bench tile-metrics projects verify e2e fixtures fixture-large \
         flush-tiles test-workers import import-bench migrate migrate-status clean keycloak-logs keycloak-reset \
-        optimize prepare-tiles
+        optimize prepare-tiles build-wasm
 
 .DEFAULT_GOAL := help
 
@@ -83,6 +83,12 @@ typecheck: ## Project-wide TypeScript check
 
 lint: ## ESLint: unused code, React hooks, files over 600 lines
 	$(TOOLS) run --build --rm test pnpm lint
+
+build-wasm: ## EXPERIMENT: build the Rust cell module into apps/web/public/cellprep.wasm
+	docker run --rm -v "$(CURDIR)/apps/web:/web" -v wcad-rustup:/usr/local/rustup -v wcad-cellprep-target:/target \
+	  -e CARGO_TARGET_DIR=/target -w /web/wasm/cellprep rust:1-slim sh -c 'rustup target add wasm32-unknown-unknown && \
+	  cargo build --release --target wasm32-unknown-unknown && mkdir -p /web/public && \
+	  cp /target/wasm32-unknown-unknown/release/cellprep.wasm /web/public/cellprep.wasm && ls -l /web/public/cellprep.wasm'
 
 depcruise: ## Enforce architectural boundaries (guardrail G1)
 	$(TOOLS) run --build --rm test pnpm depcruise

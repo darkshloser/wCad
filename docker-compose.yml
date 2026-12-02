@@ -130,6 +130,11 @@ services:
       context: .
       dockerfile: docker/api.Dockerfile
       target: dev
+    # EXPERIMENT (2026-12-01): a crash (e.g. out of memory) ends the process and Docker starts it
+    # again, instead of `node --watch` waiting for a file change with the API down. Without
+    # --watch: restart the container after API changes (Windows did not reload anyway).
+    command: pnpm --filter @wcad/api start
+    restart: unless-stopped
     depends_on:
       postgis:
         condition: service_healthy

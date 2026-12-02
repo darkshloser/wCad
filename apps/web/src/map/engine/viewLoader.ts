@@ -31,6 +31,16 @@ import {
   nextLoad,
 } from '../rules/workingSetPlan.ts';
 import type { WorkingCopy } from './workingCopy.ts';
+import { EXPERIMENT_NO_TILES } from '../../experiment.ts';
+
+// EXPERIMENT: no limit on the editable copy — every object at every zoom.
+const LIMIT = EXPERIMENT_NO_TILES ? Number.POSITIVE_INFINITY : WORKING_SET_LIMIT;
+
+/** EXPERIMENT: the page's JavaScript memory (Chrome only), for the console. */
+export function heapMB(): string {
+  const m = (performance as { memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number } }).memory;
+  return m ? `heap ${Math.round(m.usedJSHeapSize / 1048576)} of ${Math.round(m.jsHeapSizeLimit / 1048576)} MB` : 'heap n/a';
+}
 
 /**
  * Keeps the editable copy covering the view (knowledge/performance-and-sync-spec.md H, P, R, S–U):
@@ -60,6 +70,10 @@ export interface ViewLoaderDeps {
   toolGuide(): string;
   /** An import or undo changed the project: the shell re-reads it and rebuilds the map. */
   onRemoteReload(): void;
+  /** EXPERIMENT (draw once): cells of the current load arrived so far, of how many. */
+  onCellProgress?(done: number, total: number): void;
+  /** EXPERIMENT (draw once): a load finished (loaded, too many, or failed) — not when cancelled. */
+  onLoadEnd?(): void;
 }
 
 export class ViewLoader {
@@ -71,7 +85,11 @@ export class ViewLoader {
   readonly cells = new Map<string, HeldCell>();
   #loadSeq = 0;
   /** Loads after the view has been still for 0.5 s; cancels a load when it moves again (spec R). */
-  readonly #loader = new SettledLoader((signal) => this.#sync(signal));
+  readonly #loader = new SettledLoader((signal) =>
+    this.#sync(signal).finally(() => {
+      if (!signal.aborted) this.#deps.onLoadEnd?.();
+    }),
+  );
   readonly #deps: ViewLoaderDeps;
 
   constructor(deps: ViewLoaderDeps) {
@@ -189,14 +207,15 @@ export class ViewLoader {
     const z = cellZoomForResolution(scheme, d.resolution());
     const plan = planCells(scheme, z, view);
     const lod = cellLod(scheme, z);
-    const stats = { bytes: 0, objects: 0, serverMs: 0, dbMs: 0, decodeMs: 0, fetched: 0 };
+    const stats = { bytes: 0, objects: 0, serverMs: 0, dbMs: 0, decodeMs: 0, fetched: 0, planned: 0 };
+    stats.planned = missing(this.cells, plan.view).length + missing(this.cells, plan.ring).length;
     try {
       this.#dropCells(scheme, cellsToDrop(scheme, this.cells, plan.keep));
       if (!(await this.#fetchCells(store, scheme, missing(this.cells, plan.view), lod, stats, signal))) return;
 
       // The view's own cells hold too many objects: tiles only, as before cells (spec S).
       const viewCells = plan.view.map((c) => coveringCell(this.cells, c));
-      if (viewCells.some((h) => h === null || h.tooMany) || d.working.countTouching(view) > WORKING_SET_LIMIT) {
+      if (viewCells.some((h) => h === null || h.tooMany) || d.working.countTouching(view) > LIMIT) {
         for (const [key, h] of this.cells) if (!h.tooMany) this.cells.delete(key);
         d.working.replace([]);
         this.coverage = { kind: 'too-many', area: view };
@@ -207,9 +226,9 @@ export class ViewLoader {
 
       // The ring, nearest first, while the editable copy stays within its budget.
       for (const c of missing(this.cells, plan.ring)) {
-        if (d.working.size >= WORKING_SET_LIMIT) break;
+        if (d.working.size >= LIMIT) break;
         if (!(await this.#fetchCells(store, scheme, [c], lod, stats, signal))) return;
-        if (d.working.size > WORKING_SET_LIMIT) {
+        if (d.working.size > LIMIT) {
           this.#dropCells(scheme, [cellKeyOf(c)]);
           break;
         }
@@ -250,7 +269,7 @@ export class ViewLoader {
     scheme: TileScheme,
     cells: readonly TileCoord[],
     lod: number,
-    stats: { bytes: number; objects: number; serverMs: number; dbMs: number; decodeMs: number; fetched: number },
+    stats: { bytes: number; objects: number; serverMs: number; dbMs: number; decodeMs: number; fetched: number; planned: number },
     signal?: AbortSignal,
   ): Promise<boolean> {
     const d = this.#deps;
@@ -260,7 +279,9 @@ export class ViewLoader {
       const batch = cells.slice(i, i + 4);
       for (const _ of batch) d.perf.countRequest('cell', 'started');
       const results = await Promise.all(
-        batch.map((c) => store.cell!(c.z, c.x, c.y, { v, e, lod, bbox: tileBBox(scheme, c), ...(signal ? { signal } : {}) })),
+        batch.map((c) =>
+          store.cell!(c.z, c.x, c.y, { v, e, lod, bbox: tileBBox(scheme, c), prepare: d.working.prepareOptions(), ...(signal ? { signal } : {}) }),
+        ),
       );
       let aborted = false;
       results.forEach((r, k) => {
@@ -271,6 +292,7 @@ export class ViewLoader {
         }
         this.#addCell(batch[k]!, r, lod);
         stats.fetched++;
+        d.onCellProgress?.(stats.fetched, Math.max(stats.planned, stats.fetched));
         if (r.stats) {
           if (r.stats.browserCache) d.perf.countRequest('cell', 'cached');
           stats.bytes += r.stats.bytes;
@@ -293,7 +315,15 @@ export class ViewLoader {
       tooMany: r.truncated,
       ids: r.elements.map((e) => e.id),
     });
-    if (!r.truncated && r.elements.length > 0) this.#deps.working.add(r.elements, lod > 0);
+    if (r.truncated || r.elements.length === 0) return;
+    const t0 = performance.now();
+    if (r.prepared) this.#deps.working.addPrepared(r.prepared, r.elements, lod > 0);
+    else this.#deps.working.add(r.elements, lod > 0);
+    // EXPERIMENT (data/cellPrep): where a cell's time goes, to compare ?prep=off|js|wasm.
+    const s = r.stats;
+    const how = r.prepared ? `prepare ${r.prepared.prepareMs.toFixed(1)} ms (${r.prepared.engine}), records ${(r.recordsMs ?? 0).toFixed(1)} ms` : `decode ${(s?.decodeMs ?? 0).toFixed(1)} ms (off)`;
+    const moved = s?.transferMs !== undefined ? `, to page ${s.transferMs.toFixed(1)} ms` : '';
+    console.info(`[wcad] cell ${c.z}/${c.x}/${c.y}: ${r.elements.length} objects, ${how}${moved}, add ${(performance.now() - t0).toFixed(1)} ms, ${heapMB()}`);
   }
 
   /**

@@ -69,8 +69,10 @@ Each app and package has a short `README.md` with its module map.
 |---|---|---|---|
 | Sign-in, rights, GDPR | access-control | `packages/access`, `apps/api/src/app.ts`, `routes/{account,members,gdpr}.ts`, `web/src/auth/oidc.ts`, migration 002 | `packages/access/test`, `apps/api/test`, `e2e/access.spec.ts` |
 | Projects, members UI | access-control | `routes/projects.ts`, `routes/members.ts`, `web/src/shell/{AuthGate,MembersPanel,TopBar}.tsx` | `apps/api/test` |
-| Tiles (grey backdrop) | performance-and-sync (M, T, X) | `apps/tiles/src`, `store-postgis/src/tileQuery.ts`, `tiling/src`, `web/src/map/backdrop.ts` | `store-postgis/test/tileQuery.test.ts`, `tiling/test` |
-| Editable copy: cells, loading, IndexedDB | performance-and-sync (R, S, U) | `routes/cells.ts`, `api/src/cells.ts`, `web/src/map/rules/{cellPlan,loadRules,workingSetPlan}.ts`, `web/src/data/{RemoteStore,cellStore,elementFetch}.ts`, `web/src/map/engine/{viewLoader,workingCopy}.ts` | `web/test/map/rules/cellPlan.test.ts`, `web/test/data`, `e2e/cells.spec.ts` |
+| Tiles (grey backdrop; not drawn in the browser since 2026-12-01, Z1) | performance-and-sync (M, T, X, Z1) | `apps/tiles/src`, `store-postgis/src/tileQuery.ts`, `tiling/src`, `web/src/map/backdrop.ts` | `store-postgis/test/tileQuery.test.ts`, `tiling/test` |
+| Editable copy: cells, loading, IndexedDB | performance-and-sync (R, S, U, Z2, Z5) | `routes/cells.ts`, `api/src/cells.ts`, `store-postgis` `cellStream`, `web/src/map/rules/{cellPlan,loadRules,workingSetPlan}.ts`, `web/src/data/{RemoteStore,cellStore,elementFetch}.ts`, `web/src/map/engine/{viewLoader,workingCopy}.ts`, `web/src/experiment.ts` | `web/test/map/rules/cellPlan.test.ts`, `web/test/data`, `e2e/cells.spec.ts` |
+| Cell preparation (Rust/WASM + JS twin) | performance-and-sync Z3 | `web/wasm/cellprep/src/lib.rs`, `web/src/data/cellPrep/` | `web/test/data/cellPrep.test.ts` |
+| Draw once (new map, after import) | performance-and-sync Z4 | `web/src/map/engine/drawOnce.ts`, `web/src/components/DrawingOverlay.tsx`, `App.tsx` | `web/test/map/drawOnce.test.ts` |
 | Wire format, store contract | performance-and-sync (G, I) | `store-contract/src/{wireFormat,GeometryStore}.ts`, `store-postgis/src/PostgresStore.ts` | `store-contract/test`, `store-postgis/test` |
 | Selection, Pan, menus, keyboard | selection | `web/src/map/rules/{selection,toolRules}.ts`, `web/src/map/hitTest.ts`, `web/src/map/engine.ts` | `web/test/map/rules`, `e2e/tools.spec.ts` |
 | Snapping | snapping | `web/src/map/rules/snapping.ts`, `web/src/map/engine/snapper.ts`, `web/src/components/SnapMenu.tsx`, `web/src/settings/snapSettings.ts` | `web/test/map/rules/snapping.test.ts` |
@@ -91,6 +93,7 @@ Each app and package has a short `README.md` with its module map.
 .\wcad.ps1 typecheck
 .\wcad.ps1 test-workers  # Python tests against PostGIS
 .\wcad.ps1 e2e           # Playwright against the running stack
+.\wcad.ps1 build-wasm    # Rust cell module -> apps/web/public/cellprep.wasm
 .\wcad.ps1 help          # everything else
 ```
 
@@ -119,6 +122,9 @@ The `Makefile` has the same targets for Linux/macOS.
   `pnpm lint`, `pnpm depcruise`, and the worker tests.
 - Authoritative geometry is float64 and travels as EWKB, never WKT (G2). The backdrop (tiles) is
   display-only and is never hit-tested or edited (P1).
+- The Rust cell module (`apps/web/wasm/cellprep`) and its JavaScript twin
+  (`apps/web/src/data/cellPrep/prepareJs.ts`) write the same bytes: change both or neither, then
+  `.\wcad.ps1 build-wasm` and the unit tests.
 - Keep non-DOM logic in pure modules with unit tests; cover interaction with Playwright specs in
   `apps/web/e2e`.
 - Never report an unmeasured budget as passing.

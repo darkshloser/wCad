@@ -40,6 +40,8 @@ import { type Api, type BlockAttribute, type Me, type ProjectDetail, apiTimings 
 import type { AuthSession } from './auth/oidc.ts';
 import { RemoteStore } from './data/RemoteStore.ts';
 import { ViewMenu } from './components/ViewMenu.tsx';
+import { DrawingOverlay } from './components/DrawingOverlay.tsx';
+import type { DrawingState } from './map/engine/drawOnce.ts';
 import { graphicsEnv, rememberWebGLFailure } from './settings/graphicsEnv.ts';
 import { browserStorage, loadView, saveView } from './settings/viewMemory.ts';
 
@@ -85,6 +87,11 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
   const [importChip, setImportChip] = useState<string | null>(null);
   const [trackImports, setTrackImports] = useState(0);
   const lastView = useRef<ViewState | null>(null);
+  // EXPERIMENT (draw once): the dialog while a new map loads and draws; what it is drawing; and
+  // the previous map's selection, restored once the new one has drawn.
+  const [drawing, setDrawing] = useState<DrawingState | null>(null);
+  const drawingTitle = useRef<string | null>(null);
+  const lastSelection = useRef<readonly string[]>([]);
   // Zoom to data (selection spec §4.3): a fit waiting for the next map, and imports I started.
   const pendingFit = useRef<BBox | null>(null);
   const myImports = useRef(new Set<string>());
@@ -167,6 +174,13 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
         onZoomToData: () => void zoomToDataRef.current(),
         onViewChanged: (v) => saveView(project.id, v),
         onGraphicsFallback: rememberWebGLFailure,
+        onDrawing: (state) => {
+          setDrawing(state);
+          if (state !== null) return;
+          drawingTitle.current = null;
+          if (lastSelection.current.length > 0) engineRef.current?.restoreSelection(lastSelection.current);
+          lastSelection.current = [];
+        },
       },
       TILE_SERVICE_URL && project.tiling
         ? { tileServiceUrl: TILE_SERVICE_URL, projectExtent: project.tiling.extent, getToken: () => session.accessToken() }
@@ -198,6 +212,7 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
 
     return () => {
       lastView.current = engine.viewState();
+      lastSelection.current = engine.selectedIds;
       engine.dispose();
       store.dispose();
       engineRef.current = null;
@@ -227,6 +242,9 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
         } else setImportChip(null);
         if (finished.length > 0) {
           const done = list.find((i) => i.id === finished[0]);
+          // Only these change the project, and so rebuild the map (with the drawing dialog).
+          if (done?.status === 'succeeded') drawingTitle.current = `Import of “${done.fileName}” finished — drawing it on the map`;
+          if (done?.status === 'undone') drawingTitle.current = `Import of “${done.fileName}” undone — updating the drawing`;
           // My own successful import: show its objects (spec §4.3). A colleague's never moves the view.
           const mine = done && done.status === 'succeeded' && myImports.current.has(done.id) && done.report?.extent;
           if (mine) {
@@ -446,6 +464,7 @@ export function App({ project, api, session, me, onSwitchProject, onReloadProjec
         }}
       />
 
+      {drawing && <DrawingOverlay state={drawing} title={drawingTitle.current ?? `Opening “${project.name}”`} />}
       <div className="workspace">
         <div
           className={`map bg-${view.background}`}

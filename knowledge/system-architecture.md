@@ -1,6 +1,6 @@
 # wCAD — system architecture (as built)
 
-Status: **living document, last updated 2026-11-29.** It describes what is actually running today:
+Status: **living document, last updated 2026-12-01.** It describes what is actually running today:
 containers, ports, data stores, request flows and configuration. The design rationale (principles
 P1–P6, guardrails G1–G4, budgets) stays in
 [docs/CAD-GIS-Web-App-Architecture.md](../docs/CAD-GIS-Web-App-Architecture.md); this file is the
@@ -48,6 +48,9 @@ flowchart LR
   WK --- O
 ```
 
+Since 2026-12-01 the browser draws no tiles (performance spec Z1): the `tiles` container and its
+caches still run and are refreshed after imports, but nothing in the browser requests them.
+
 The browser talks to **one origin** (the web container). The only exception is the Keycloak
 sign-in and sign-out pages, which are page navigations, not fetches. See §4 for why.
 
@@ -59,7 +62,7 @@ sign-in and sign-out pages, which are page navigations, not fetches. See §4 for
 | `valkey` | `valkey/valkey:8.1-alpine` | 6379 | `valkey:6379` | Hot tile cache, and the API's cache of built cells of the editable copy (BSD fork of Redis; Redis itself is not used for licence reasons) | — |
 | `keycloak` | `quay.io/keycloak/keycloak:26.0.7`, `start-dev --import-realm` | 8080 | `keycloak:8080`, management `:9000` | Identity provider (OIDC). Realm `wcad` imported from `docker/keycloak/realm/` on first start | postgis healthy |
 | `web` | `docker/web.Dockerfile` target `dev` | 5173 | `web:5173` | Vite dev server for `apps/web`; **reverse proxy** for `/api`, `/tile-service`, `/idp` | — |
-| `api` | `docker/api.Dockerfile` target `dev` | 3000 | `api:3000` | API: registration, projects, members, objects, GDPR (`apps/api`) | postgis, valkey |
+| `api` | `docker/api.Dockerfile` target `dev` | 3000 | `api:3000` | API: registration, projects, members, objects, GDPR (`apps/api`). Runs `pnpm --filter @wcad/api start` with `restart: unless-stopped`: a crash restarts it (performance spec Z6) | postgis, valkey |
 | `tiles` | `docker/tiles.Dockerfile` target `dev` | 3001 | `tiles:3001` | Vector tile (MVT) service, private: token + project permission (`apps/tiles`) | postgis, valkey |
 | `workers` | `docker/workers.Dockerfile` target `dev` | — | — | Python import workers: PostgreSQL job queue, streaming DXF import, migrations (`apps/workers`) | postgis, valkey |
 | `test` *(profile `tools`)* | `docker/node.Dockerfile` | — | — | One-shot unit / integration tests; mounts the Docker socket for Testcontainers | postgis |
@@ -168,20 +171,24 @@ Configured in `apps/web/vite.config.ts` (targets from `API_PROXY_TARGET`, `TILES
 4. RLS policies decide what is visible or writable. Attributes come only through `element_metadata()`, which checks the permission and writes an audit entry.
 5. Every response carries `Server-Timing` (`db`, `total`).
 
-### Working copy (objects the user can select, snap to and edit) — in cells (performance spec R–V)
+### Working copy (objects the user can select, snap to and edit) — in cells (performance spec R–V, Z)
 1. **When:** the engine loads 0.5 s after the view stops moving, and cancels a load still running when it moves again (`SettledLoader`, `apps/web/src/map/rules/loadRules.ts`).
 2. **What:** cells, which are tiles of the project's own pyramid one zoom coarser than the view. View cells come first, nearest the centre, then a ring of half a view (`cellPlan.ts`). A coarser cell already held answers for its finer cells; cells outside the ring are let go.
 3. **Request:** `GET /api/projects/:id/cells/:z/:x/:y?v=<edit counter>&e=<tile epoch>`, made from a Web Worker (cancellable) with `Accept: application/vnd.wcad.elements`.
-   - `api` checks the rights, then looks in Valkey (`cell:<project>:<epoch>:<z/x/y>:<lod>:<v>`, 10 minutes). On a miss it builds the cell as `wcad_app`: count first, stop at 20,001 (more → `truncated`), objects at the level of detail the zoom can show (`geom_lod1..3`, exact for curves), WCE1, gzip. It stores the compressed bytes.
+   - `api` checks the rights, then looks in Valkey (`cell:<project>:<epoch>:<z/x/y>:<lod>:<v>:f<format>:all`, 10 minutes). On a miss it builds the cell as `wcad_app`: a bounded count first (the limit is 50,000,000 since spec Z2; above it → `truncated`), then the rows through a cursor, 20,000 at a time, at the level of detail the zoom can show (`geom_lod1..3`, exact for curves), written into WCE1 in 1 MB pieces and gzipped piece by piece (spec Z5). It stores the compressed bytes.
+   - A request for a cell already being built waits for that build; at most two cells are built at once per API instance.
+   - The address carries `&x=all` (spec Z2), so cells kept from the 20,000-limit days are not reused.
    - The answer is sent compressed (`content-encoding: gzip`) with `cache-control: private, max-age=31536000, immutable` and `x-wcad-cache: hit|miss`.
    - A read copy that has not reached `v` is not used for building; the primary is.
    - A wrong `e` (an import or undo since) answers 409 `stale_epoch`; the client re-reads the project.
-4. **Kept between sessions:** each cell is also stored in the browser's IndexedDB (`wcad-cells-<user id>`, at most 3,000 cells). On reopen a kept cell is used after `GET /changes?since=<its version>&bbox=<cell>` brings it up to date; if too much changed, it is fetched again. Sign-out deletes the database. A 403/404 deletes the project's cells.
-5. **Too many:** when the view's own cells hold more than 20,000 objects, the map shows tiles only, as before.
-6. **Exact geometry:** objects from simplified cells are fetched exact (`POST /exact`) before selecting or snapping to them.
-7. **Hit testing** is done from geometry and the source's spatial index (`hitTest.ts`), whichever renderer draws.
-8. **Drawing:** WebGL (`WebGLVectorLayer`) where available. Touch devices use the 2D canvas by default until checked. If WebGL draws nothing within 4 s, the engine switches to canvas, and the automatic setting avoids WebGL for 7 days in that browser. Selection highlights are drawn on a canvas overlay. The setting is in the View menu.
-9. **Snapping** searches the working copy locally. Own saves are added from the commit reply. Every 30 s, `GET /changes?since=<edit_seq>&bbox=` brings in colleagues' edits.
+4. **Prepared in the worker (spec Z3):** the worker turns the cell into flat typed arrays with display coordinates, using the Rust module `/cellprep.wasm` (built by `.\wcad.ps1 build-wasm` into `apps/web/public/`) or its JavaScript twin, and transfers them to the page without copying. `?prep=off|js|wasm` chooses the path.
+5. **Kept between sessions:** each cell is also stored in the browser's IndexedDB (`wcad-cells-<user id>`, at most 3,000 cells). On reopen a kept cell is used after `GET /changes?since=<its version>&bbox=<cell>` brings it up to date; if too much changed, it is fetched again. Sign-out deletes the database. A 403/404 deletes the project's cells. Cells prepared in the worker are not stored (spec V, Z3).
+6. **No limit:** every cell of the view and its ring loads, at every zoom (spec Z2); the "too many" state no longer occurs for cells.
+7. **A new map draws once (spec Z4):** on opening a project and after an import or undo, the old map is freed, a blocking dialog shows progress, cells load with the layers hidden, and the layers are shown in one step when the load ends.
+8. **Exact geometry:** objects from simplified cells are fetched exact (`POST /exact`) before selecting or snapping to them.
+9. **Hit testing** is done from geometry and the source's spatial index (`hitTest.ts`), whichever renderer draws.
+10. **Drawing:** WebGL (`WebGLVectorLayer`) where available. Touch devices use the 2D canvas by default until checked. If WebGL draws nothing within 4 s, the engine switches to canvas, and the automatic setting avoids WebGL for 7 days in that browser. Selection highlights are drawn on a canvas overlay. The setting is in the View menu.
+11. **Snapping** searches the working copy locally. Own saves are added from the commit reply. Every 30 s, `GET /changes?since=<edit_seq>&bbox=` brings in colleagues' edits.
 
 `POST /api/projects/:id/working-set` (area-based) stays for stores without cells and for tools.
 
@@ -197,6 +204,8 @@ Configured in `apps/web/vite.config.ts` (targets from `API_PROXY_TARGET`, `TILES
 - `GET /api/projects/:id/blocks` lists definitions with reference counts; `GET /api/projects/:id/elements/:eid/block-attributes` returns ATTRIB values to Owners only.
 
 ### Tiles
+*Not requested by the browser since 2026-12-01 (performance spec Z1); the service is kept and refreshed after imports.*
+
 1. The browser (OpenLayers) requests `/tile-service/tiles/:project/{z}/{x}/{y}.mvt` with the bearer token.
 2. `tiles` verifies the token, then checks that the user may see geometry in that project (cached 30 seconds per user and project).
 3. `tiles` serves the tile from the cache tiers: Valkey (hot), then the object store (cold), then PostGIS, which generates it as `wcad_app` under the same RLS.
@@ -240,7 +249,7 @@ Configured in `apps/web/vite.config.ts` (targets from `API_PROXY_TARGET`, `TILES
    - `tiles` `POST /admin/after-change?project` with the shared secret: it re-reads the project (extent and the new `tile_epoch`) and prepares the zoomed-out levels under the new keys; detailed tiles are built on request;
    - the report is written to `imports.report`;
    - the uploaded file is deleted (also after a cancel; a failed import keeps it 5 days for a retry).
-6. **Clients:** they poll `GET /imports` while one runs (the top-bar chip). When it finishes they re-read the project and rebuild the map if the extent or tile version changed. Colleagues get the same through the change check.
+6. **Clients:** they poll `GET /imports` while one runs (the top-bar chip). When it finishes they re-read the project and rebuild the map if the extent or tile version changed — drawn once, behind the "drawing it on the map" dialog (performance spec Z4). Colleagues get the same through the change check.
 7. **CSV / TXT points (spec §8):** one **Import** button opens a format chooser; DXF follows steps 1–6.
    - A `.csv`/`.txt`/`.tsv` upload (`imports.format = 'csv'`) is `ready` without a scan. The browser reads the first 512 KB itself for detection and the live preview, while the file uploads.
    - `POST /api/projects/:id/imports/:iid/analyse {sourceCrs, options}` (options checked by `apps/api/src/csvOptions.ts`) → `app_analyse_import` queues `csv-analyse`; `workers` checks every row and writes `analysis` plus the error report, served by `GET …/imports/:iid/error-report`.
@@ -301,7 +310,7 @@ Keycloak realm (`docker/keycloak/realm/wcad-realm.json`):
 
 | Path | Role |
 |---|---|
-| `apps/web` | React + OpenLayers client. `src/map/engine.ts` owns the map, with its parts in `src/map/engine/`; `src/map/rules/` DOM-free rules; `src/data/` API client, stores, binary decode worker, upload; `src/auth/` OIDC; `src/settings/` per-browser settings; `src/shell/` sign-in gate, project picker, top bar, panels, import; `src/landing/` landing and register pages |
+| `apps/web` | React + OpenLayers client. `src/map/engine.ts` owns the map, with its parts in `src/map/engine/` (incl. `drawOnce.ts`); `src/map/rules/` DOM-free rules; `src/data/` API client, stores, binary decode worker, cell preparation (`cellPrep/`), upload; `wasm/cellprep/` the Rust cell module (built to `public/cellprep.wasm`); `src/experiment.ts` the switches of performance spec Z; `src/auth/` OIDC; `src/settings/` per-browser settings; `src/shell/` sign-in gate, project picker, top bar, panels, import; `src/landing/` landing and register pages |
 | `apps/api` | `src/main.ts` HTTP server, CORS, body limits, compression; `src/app.ts` sign-in, rights and route wiring; `src/routes/` routes per area; `src/keycloak.ts` admin calls; `src/registration.ts` validation and rate limiter |
 | `apps/tiles` | `src/main.ts` server; `src/access.ts` token and permission check; `src/tiers.ts` Valkey and object-store cache tiers |
 | `apps/workers` | Python: job queue, DXF import, migrations (`wcad_workers/`) |
@@ -309,7 +318,7 @@ Keycloak realm (`docker/keycloak/realm/wcad-realm.json`):
 | `packages/geo-core`, `store-contract`, `store-postgis`, `tiling` | Geometry, storage contract (and `test-data/` shared with Python), PostGIS store and project registry, tile maths (and `@wcad/tiling/compress`, gzip for API and tiles, Node only) |
 | `docker/` | Dockerfiles, `postgis/` schema and migrations, `keycloak/` realm, `nginx/` production web config |
 | `tools/` | Seed loader, fixtures, benchmarks, e2e port forwarder |
-| `wcad.ps1` / `Makefile` | All commands (`up`, `test`, `e2e`, `keycloak-reset`, `projects`, …) |
+| `wcad.ps1` / `Makefile` | All commands (`up`, `test`, `e2e`, `keycloak-reset`, `projects`, `build-wasm`, …). `build-wasm` runs the `rust:1-slim` image with volumes `wcad-rustup` and `wcad-cellprep-target` (toolchain and build cache) |
 
 ## 7. Development vs production
 
@@ -338,9 +347,13 @@ Keycloak realm (`docker/keycloak/realm/wcad-realm.json`):
 - **One worker container** runs jobs one at a time. A quick scan waits behind a running import, so
   for busy installations run more: `docker compose up -d --scale workers=2`. Imports into the same
   project are serialised by the queue in any case.
-- **The API does not reload code changes in development.** `node --watch` does not see file
-  changes made on the Windows host inside the container (Vite does, because it polls). After
-  changing `apps/api` or `packages/*`, run `docker compose restart api` (and `tiles`).
+- **The API does not reload code changes in development.** It runs without `--watch` since
+  2026-12-01 (so a crash restarts it instead of waiting; `--watch` never saw Windows host changes
+  anyway). After changing `apps/api` or `packages/*`, run `docker compose restart api` (and `tiles`).
+- **`cellprep.wasm` is built, not checked in.** Without it the browser uses the JavaScript twin
+  (same result, slower); run `.\wcad.ps1 build-wasm` after changing `apps/web/wasm/cellprep`.
+- **The browser holds the whole project when zoomed out** (performance spec Z2). Estimated 1.2–1.8
+  GB for 1M objects; pans and zooms at that size still make OpenLayers rebuild all buffers (Z4).
 - Uploads are joined into one file by the API process (streamed). A 4 GB file therefore takes
   the API a few seconds of disk time on `…/complete`.
 - The `tools/seed` bulk loader does not log a bulk change or optimise map order. Run `.\wcad.ps1 optimize -Project <id>` after seeding.

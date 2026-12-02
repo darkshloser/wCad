@@ -120,6 +120,7 @@ $Tasks = [ordered]@{
     'typecheck'        = 'Project-wide TypeScript check'
     'depcruise'        = 'Architectural boundary enforcement (guardrail G1)'
     'lint'             = 'ESLint: unused code, React hooks, files over 600 lines'
+    'build-wasm'       = 'EXPERIMENT: build the Rust cell module into apps/web/public/cellprep.wasm'
     'fixtures'         = 'Generate the standard fixture set'
     'fixture-large'    = 'Generate the 10M-entity fixture (~1.4 GB)'
     'seed'             = 'Bulk-load a fixture for benchmarking (-File fixtures\blocks.dxf)'
@@ -232,6 +233,16 @@ switch ($Task.ToLowerInvariant()) {
     'lint' {
         Assert-Docker; Assert-Env
         Invoke-Checked ($Tools + @('run', '--build', '--rm', 'test', 'pnpm', 'lint'))
+    }
+
+    'build-wasm' {
+        # EXPERIMENT (2026-11-30): Rust -> WebAssembly in the official Rust image; the toolchain
+        # and build cache stay in Docker volumes, so later builds take seconds.
+        Assert-Docker
+        $web = (Join-Path $PSScriptRoot 'apps/web')
+        Invoke-Checked @('docker', 'run', '--rm', '-v', "${web}:/web", '-v', 'wcad-rustup:/usr/local/rustup',
+            '-v', 'wcad-cellprep-target:/target', '-e', 'CARGO_TARGET_DIR=/target', '-w', '/web/wasm/cellprep', 'rust:1-slim',
+            'sh', '-c', 'rustup target add wasm32-unknown-unknown && cargo build --release --target wasm32-unknown-unknown && mkdir -p /web/public && cp /target/wasm32-unknown-unknown/release/cellprep.wasm /web/public/cellprep.wasm && ls -l /web/public/cellprep.wasm')
     }
 
     'depcruise' {

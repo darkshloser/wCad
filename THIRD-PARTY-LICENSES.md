@@ -42,6 +42,7 @@ wCAD is **proprietary software of Geosoftware Ltd., all rights reserved** (see `
 | jose | MIT | Safe — token verification in the API and tile service |
 | psycopg 3 | **LGPL-3.0** | Safe — imported library in the Python workers, not modified |
 | Playwright | Apache-2.0 | Safe — test tooling only |
+| Rust toolchain and standard library (`rust:1-slim` image, `wasm32-unknown-unknown`) | MIT / Apache-2.0 | Safe — builds `cellprep.wasm`; the module uses only the standard library, no crates |
 
 ---
 

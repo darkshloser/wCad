@@ -4,7 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import type { ElementRecord } from '../src/GeometryStore.ts';
-import { compactCurve, decodeElements, encodeElements } from '../src/wireFormat.ts';
+import { ElementEncoder, compactCurve, decodeElements, encodeElements } from '../src/wireFormat.ts';
 
 const rec = (over: Partial<ElementRecord> = {}): ElementRecord => ({
   id: '12345678901',
@@ -73,3 +73,38 @@ describe('binary element wire format (performance spec I)', () => {
     expect(compactCurve(rec({ coords: path })).coords).toHaveLength(100);
   });
 });
+
+describe('ElementEncoder (streamed cells)', () => {
+  const join = (chunks: Uint8Array[]) => {
+    const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+    let at = 0;
+    for (const c of chunks) {
+      out.set(c, at);
+      at += c.length;
+    }
+    return out;
+  };
+  const batch = [
+    rec(),
+    rec({ id: 'a', kind: 'arc', coords: [[0, 0], [1, 1]], params: { cx: 0, cy: 0, r: 1, startAngle: 0, endAngle: 1, ccw: 1, custom: 5 } }),
+    rec({ id: 't', kind: 'text', coords: [[2, 2]], text: 'Здравей '.repeat(20), params: { height: 2 } }),
+    rec({ id: 'i', kind: 'insert', coords: [[3, 3]], blockId: '42', transform: [1, 0, 0, 1, 3, 3] }),
+  ];
+
+  it('writes the same bytes in small pieces as in one', () => {
+    for (const size of [1, 7, 64, 1 << 20]) {
+      const enc = new ElementEncoder(size);
+      for (const r of batch) enc.add(r);
+      expect(enc.count).toBe(batch.length);
+      expect(join(enc.finish(true))).toEqual(encodeElements({ truncated: true, elements: batch }));
+    }
+  });
+
+  it('decodes back, and an empty batch is a valid one', () => {
+    const enc = new ElementEncoder(16);
+    for (const r of batch) enc.add(r);
+    expect(decodeElements(join(enc.finish(false))).elements).toHaveLength(4);
+    expect(decodeElements(join(new ElementEncoder().finish(false)))).toEqual({ truncated: false, elements: [] });
+  });
+});
+

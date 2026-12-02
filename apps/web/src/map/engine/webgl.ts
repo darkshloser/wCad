@@ -46,6 +46,8 @@ export function watchWebGL(w: WebGLWatch): void {
   let firstWithObjects = 0;
   const onRender = (ev: { context?: unknown }) => {
     if (drawn || !w.isCurrent()) return;
+    // Still building its buffers (a million objects take a while): not a failure yet.
+    if ((layer.getRenderer() as unknown as { ready?: boolean } | null)?.ready === false) return;
     if (!w.objectsInView()) return;
     const gl = ev.context as WebGLRenderingContext | undefined;
     if (!gl || typeof gl.readPixels !== 'function') return;

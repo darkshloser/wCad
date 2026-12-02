@@ -277,3 +277,12 @@ button.danger { background: #9b2c2c; color: #fff; border-color: #9b2c2c; }
 .blocks-table tr.unused td { color: var(--muted); }
 .block-flag { font-size: 11px; color: #f6ad55; }
 .properties .block-attrs td:first-child { color: var(--muted); padding-right: 8px; }
+
+/* EXPERIMENT (2026-12-01): draw-once dialog (components/DrawingOverlay.tsx), above everything. */
+.drawing-overlay { z-index: 1000; cursor: progress; }
+.drawing-box { width: min(440px, 92vw); }
+.drawing-box h2 { margin: 0 0 8px; font-size: 15px; }
+.drawing-bar { position: relative; height: 6px; overflow: hidden; border-radius: 3px; background: var(--border); margin: 10px 0; }
+.drawing-bar-fill { height: 100%; background: #4f9dff; transition: width 0.2s; }
+.drawing-bar-busy { position: absolute; height: 100%; width: 30%; background: #4f9dff; animation: import-slide 1.2s linear infinite; }
+.drawing-hint { opacity: 0.7; font-size: 12px; margin: 0; }

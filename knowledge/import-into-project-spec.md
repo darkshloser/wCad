@@ -144,6 +144,7 @@ tiles, working copy), `system-architecture.md` (containers, flows).
   - The tile grid is anchored on the project extent. An import that grows the extent therefore changes the grid.
   - In that case the project's tiles are rebuilt: zoomed-out levels are prepared in the background, detailed ones are built on request.
   - Open clients get a **"project extent changed — reload"** signal in the change check and rebuild their map without the user reloading the page.
+  - Since 2026-12-01 every such rebuild draws once, behind a blocking "drawing it on the map" dialog (performance spec Z4).
   - An import inside the existing extent only refreshes the tiles it touches.
 - **Map order (performance item K):** the CLUSTER rewrite is **not** run automatically after an import into a live project, because it locks the project. The report suggests `wcad.ps1 optimize` when the import added more than 20 % to the project.
 - **Prepared tiles (item L):** re-prepared for the import's extent at the end.

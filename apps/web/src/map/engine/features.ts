@@ -10,6 +10,7 @@ import { Circle as CircleGeom, LineString, Point, Polygon } from 'ol/geom';
 import { fromCircle } from 'ol/geom/Polygon';
 import { type Arc, type BBox, type ElementKind, tessellate } from '@wcad/geo-core';
 import { type Change, type ElementRecord, textBBox, textCorners, textParams } from '@wcad/store-contract';
+import type { PreparedCell } from '../../data/cellPrep/format.ts';
 import { circleSegments } from '../hitTest.ts';
 
 /** Records → OpenLayers features, and the small record helpers the engine shares. */
@@ -50,6 +51,39 @@ export function toFeature(rec: ElementRecord, tolerance: number, ring = false): 
     feature = new Feature(new LineString(xy));
   }
 
+  feature.set('elementId', rec.id);
+  feature.set('version', rec.version);
+  feature.set('kind', rec.kind);
+  return feature;
+}
+
+/**
+ * EXPERIMENT (data/cellPrep): the feature for object `i` of a prepared cell, from its display
+ * coordinates — the same geometry toFeature gives. Null where toFeature must do it (texts, block
+ * references, circles prepared for the other renderer).
+ */
+export function preparedFeature(p: PreparedCell, i: number, rec: ElementRecord, ring: boolean): Feature | null {
+  const kind = p.kinds[i]!;
+  if (kind === 7 || kind === 8) return null;
+  const a = p.dispStart[i]!;
+  const b = p.dispStart[i + 1]!;
+  const flat = () => Array.from(p.disp.subarray(a, b));
+  let geometry;
+  if (kind === 6 && rec.params) {
+    const { cx, cy, r } = rec.params;
+    if (cx === undefined || cy === undefined || r === undefined) return null;
+    if (!ring) geometry = new CircleGeom([cx, cy], r);
+    else if (p.rings) geometry = new Polygon(flat(), 'XY', [b - a]);
+    else return null;
+  } else if (kind === 1) {
+    if (b - a < 2) return null;
+    geometry = new Point([p.disp[a]!, p.disp[a + 1]!]);
+  } else if (kind === 4) {
+    geometry = new Polygon(flat(), 'XY', [b - a]);
+  } else {
+    geometry = new LineString(flat(), 'XY');
+  }
+  const feature = new Feature(geometry);
   feature.set('elementId', rec.id);
   feature.set('version', rec.version);
   feature.set('kind', rec.kind);

@@ -198,6 +198,12 @@ The read path exists to answer one question fast: *what should be drawn in this 
 
 ### 5.1 Rendering in OpenLayers
 
+> **As built since 2026-12-01** (`knowledge/performance-and-sync-spec.md` §6): the browser draws
+> no backdrop tiles. Every object is in the editable copy at every zoom, loaded in cells, prepared
+> in a Web Worker (Rust/WebAssembly) and drawn with `WebGLVectorLayer`. P1 still holds: what is
+> edited and snapped to is always exact float64 geometry. The tile service below is kept but unused
+> by the browser.
+
 - **Backdrop:** `ol/layer/VectorTile` consuming the MVT endpoint, `renderMode: 'hybrid'` (polygons and lines rasterized, text/symbols kept as vectors). This is where the millions of objects live, and no `ol/Feature` object is created for them.
 - **Working set:** `WebGLVectorLayer` — since OL 10.4 the WebGL vector renderer handles lines and polygons as well as points, with triangulation and line-offset computation moved to a worker off the main thread. Fed by bbox-strategy loading of exact geometry.
 - **Escape hatch:** if OL's renderers become the bottleneck at the extreme end, a custom `ol/layer/Layer` with a hand-written WebGL renderer over shared typed-array buffers keeps you inside the OpenLayers ecosystem (view, projections, interactions) without inheriting its renderer. Worth prototyping early enough that switching isn't traumatic — note that OL's WebGL *vector tile* renderer specifically is not yet a clear win over canvas, which is why the backdrop above uses canvas hybrid mode.

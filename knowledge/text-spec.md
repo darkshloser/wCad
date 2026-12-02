@@ -15,7 +15,7 @@ and editing in Properties. Moving and rotating texts with the mouse come with th
 
 | Question | Decision |
 |---|---|
-| Texts in the grey tiles | **Never.** Texts are drawn only in the editable copy. Where a view is "tiles only" (more than 20,000 objects), no texts are shown; zooming in shows them. |
+| Texts in the grey tiles | **Never.** Texts are drawn only in the editable copy. Since 2026-12-01 the browser draws no tiles and has no object limit (performance spec Z1–Z2), so texts show at every zoom (hidden below 4 px). |
 | Size | **In drawing units**, like CAD: a 2.5 m high text is 2.5 m on the map. Hidden when smaller than 4 screen pixels. |
 | Length | **1 to 100 characters** for a saved text (new or edited). Imported texts keep their full content. |
 | MTEXT | Words and line breaks kept; formatting codes dropped. The import report counts texts that lost formatting. |

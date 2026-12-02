@@ -38,6 +38,8 @@ const PARAM_KEYS = ['cx', 'cy', 'r', 'startAngle', 'endAngle', 'ccw', 'rx', 'ry'
 
 /** Version of the element format, part of cell addresses so cached cells of an older one are not reused. */
 export const ELEMENTS_FORMAT_VERSION = 3;
+/** The named params by key index (EXPERIMENT: read by apps/web/src/data/cellPrep). */
+export const ELEMENT_PARAM_KEYS: readonly string[] = PARAM_KEYS;
 const CUSTOM_KEY = 255;
 
 export interface ElementBatch {
@@ -49,90 +51,117 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 export function encodeElements(batch: ElementBatch): Uint8Array {
-  const crs = batch.elements[0]?.crs ?? '';
-  const parts: Uint8Array[] = [];
-  let size = 0;
-  const out = (b: Uint8Array) => {
-    parts.push(b);
-    size += b.length;
-  };
-  const str = (s: string) => {
-    const bytes = encoder.encode(s);
-    if (bytes.length > 0xffff) throw new Error('String too long for the element wire format');
-    const head = new Uint8Array(2);
-    new DataView(head.buffer).setUint16(0, bytes.length, true);
-    out(head);
-    out(bytes);
-  };
-
-  const header = new Uint8Array(9);
-  header.set(MAGIC, 0);
-  header[4] = batch.truncated ? 1 : 0;
-  new DataView(header.buffer).setUint32(5, batch.elements.length, true);
-  out(header);
-  str(crs);
-
-  for (const el of batch.elements) {
-    str(el.id);
-    str(el.layerId);
-    const hasZ = el.coords.length > 0 && el.coords.every((c) => c.length >= 3);
-    const params = el.params ? Object.entries(el.params).filter(([, v]) => typeof v === 'number') : [];
-    const dim = hasZ ? 3 : 2;
-
-    const fixed = new Uint8Array(1 + 1 + 4 + 32 + 4 + el.coords.length * dim * 8);
-    const dv = new DataView(fixed.buffer);
-    let o = 0;
-    dv.setUint8(o, kindToCode(el.kind));
-    o += 1;
-    const hasText = typeof el.text === 'string';
-    const isRef = typeof el.blockId === 'string' && el.transform?.length === 6;
-    dv.setUint8(o, (hasZ ? 1 : 0) | (params.length > 0 ? 2 : 0) | (hasText ? 4 : 0) | (isRef ? 8 : 0));
-    o += 1;
-    dv.setUint32(o, el.version, true);
-    o += 4;
-    for (const v of el.bbox) {
-      dv.setFloat64(o, v, true);
-      o += 8;
-    }
-    dv.setUint32(o, el.coords.length, true);
-    o += 4;
-    for (const c of el.coords) {
-      for (let i = 0; i < dim; i++) {
-        dv.setFloat64(o, c[i]!, true);
-        o += 8;
-      }
-    }
-    out(fixed);
-
-    if (params.length > 0) {
-      if (params.length > 255) throw new Error('Too many params for the element wire format');
-      out(Uint8Array.of(params.length));
-      for (const [key, value] of params) {
-        const index = (PARAM_KEYS as readonly string[]).indexOf(key);
-        out(Uint8Array.of(index >= 0 ? index : CUSTOM_KEY));
-        if (index < 0) str(key);
-        const f = new Uint8Array(8);
-        new DataView(f.buffer).setFloat64(0, value, true);
-        out(f);
-      }
-    }
-    if (typeof el.text === 'string') str(el.text);
-    if (typeof el.blockId === 'string' && el.transform?.length === 6) {
-      str(el.blockId);
-      const t = new Uint8Array(48);
-      const tv = new DataView(t.buffer);
-      el.transform.forEach((v, i) => tv.setFloat64(i * 8, v, true));
-      out(t);
-    }
-  }
-
-  const result = new Uint8Array(size);
+  const enc = new ElementEncoder();
+  for (const el of batch.elements) enc.add(el);
+  const chunks = enc.finish(batch.truncated);
+  const result = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
   let at = 0;
-  for (const p of parts) {
-    result.set(p, at);
-    at += p.length;
+  for (const c of chunks) {
+    result.set(c, at);
+    at += c.length;
   }
   return result;
+}
+
+/**
+ * Writes the format one element at a time into fixed-size chunks, so a large cell is never held
+ * as objects all at once (the API streams rows from the database into it). The header — which
+ * needs the count — comes first in finish(); the CRS is the first element's, as in encodeElements.
+ */
+export class ElementEncoder {
+  readonly #chunkSize: number;
+  readonly #chunks: Uint8Array[] = [];
+  #buf: Uint8Array;
+  #dv: DataView;
+  #o = 0;
+  #count = 0;
+  #crs: string | null = null;
+
+  constructor(chunkSize = 1 << 20) {
+    this.#chunkSize = chunkSize;
+    this.#buf = new Uint8Array(chunkSize);
+    this.#dv = new DataView(this.#buf.buffer);
+  }
+
+  get count(): number {
+    return this.#count;
+  }
+
+  add(el: ElementRecord): void {
+    this.#crs ??= el.crs;
+    this.#str(el.id);
+    this.#str(el.layerId);
+    const hasZ = el.coords.length > 0 && el.coords.every((c) => c.length >= 3);
+    const params = el.params ? Object.entries(el.params).filter(([, v]) => typeof v === 'number') : [];
+    if (params.length > 255) throw new Error('Too many params for the element wire format');
+    const dim = hasZ ? 3 : 2;
+    const hasText = typeof el.text === 'string';
+    const isRef = typeof el.blockId === 'string' && el.transform?.length === 6;
+    this.#need(1 + 1 + 4 + 32 + 4);
+    this.#dv.setUint8(this.#o, kindToCode(el.kind));
+    this.#dv.setUint8(this.#o + 1, (hasZ ? 1 : 0) | (params.length > 0 ? 2 : 0) | (hasText ? 4 : 0) | (isRef ? 8 : 0));
+    this.#dv.setUint32(this.#o + 2, el.version, true);
+    this.#o += 6;
+    for (const v of el.bbox) this.#f64(v);
+    this.#dv.setUint32(this.#o, el.coords.length, true);
+    this.#o += 4;
+    for (const c of el.coords) for (let i = 0; i < dim; i++) this.#f64(c[i]!);
+    if (params.length > 0) {
+      this.#need(1);
+      this.#buf[this.#o++] = params.length;
+      for (const [key, value] of params) {
+        const index = (PARAM_KEYS as readonly string[]).indexOf(key);
+        this.#need(1);
+        this.#buf[this.#o++] = index >= 0 ? index : CUSTOM_KEY;
+        if (index < 0) this.#str(key);
+        this.#f64(value);
+      }
+    }
+    if (hasText) this.#str(el.text!);
+    if (isRef) {
+      this.#str(el.blockId!);
+      for (const v of el.transform!) this.#f64(v);
+    }
+    this.#count++;
+  }
+
+  /** The encoded batch: header, then the elements, in chunks. The encoder is done after this. */
+  finish(truncated: boolean): Uint8Array[] {
+    if (this.#o > 0) this.#chunks.push(this.#buf.subarray(0, this.#o));
+    const crs = encoder.encode(this.#crs ?? '');
+    if (crs.length > 0xffff) throw new Error('String too long for the element wire format');
+    const header = new Uint8Array(11 + crs.length);
+    const hv = new DataView(header.buffer);
+    header.set(MAGIC, 0);
+    header[4] = truncated ? 1 : 0;
+    hv.setUint32(5, this.#count, true);
+    hv.setUint16(9, crs.length, true);
+    header.set(crs, 11);
+    return [header, ...this.#chunks];
+  }
+
+  #need(n: number): void {
+    if (this.#o + n <= this.#buf.length) return;
+    if (this.#o > 0) this.#chunks.push(this.#buf.subarray(0, this.#o));
+    this.#buf = new Uint8Array(Math.max(this.#chunkSize, n));
+    this.#dv = new DataView(this.#buf.buffer);
+    this.#o = 0;
+  }
+
+  #f64(v: number): void {
+    this.#need(8);
+    this.#dv.setFloat64(this.#o, v, true);
+    this.#o += 8;
+  }
+
+  #str(s: string): void {
+    const bytes = encoder.encode(s);
+    if (bytes.length > 0xffff) throw new Error('String too long for the element wire format');
+    this.#need(2 + bytes.length);
+    this.#dv.setUint16(this.#o, bytes.length, true);
+    this.#buf.set(bytes, this.#o + 2);
+    this.#o += 2 + bytes.length;
+  }
 }
 
 export function decodeElements(input: ArrayBuffer | Uint8Array): ElementBatch {

@@ -4,6 +4,38 @@ What each session changed, newest first. **Not needed at the start of a session*
 [project-status.md](project-status.md) for the current state; come here only for the history of a
 decision or a fix.
 
+- 2026-12-01: **No-tiles experiment accepted** (started 2026-11-29; performance spec §6, Z1–Z6).
+  Goal: find where drawing lost its responsiveness by drawing only the editable copy, at every
+  zoom. The product owner tested 100K and then 1M objects in Chrome and accepted it.
+  - **Z1/Z2 (2026-11-29):** no backdrop or basemap in the browser; no 20,000 limit for cells
+    (browser and API; cell address `&x=all`, cache key `:all`). Switches `EXPERIMENT_NO_TILES`
+    (`apps/web/src/experiment.ts`) and `EXPERIMENT_NO_LIMIT` (`apps/api/src/routes/cells.ts`).
+  - **Z3 (2026-11-30):** cell preparation in the worker — Rust module `apps/web/wasm/cellprep`
+    (no crates, 48 KB as built) and its JavaScript twin `src/data/cellPrep/`, writing the same
+    WCP1 bytes; typed arrays transferred to the page; records build coordinates on demand. Why:
+    the copy of hundreds of thousands of decoded records from the worker and per-object feature
+    building were the main-thread cost. `.\wcad.ps1 build-wasm` / `make build-wasm` added. The
+    module agreed with the twin in the unit test. Result: 100K drew in all modes; 1M drew, then
+    the tab crashed.
+  - **Z4 (2026-12-01):** draw once. Cause of the 1M tab crash: OpenLayers' WebGL layer rebuilt
+    the buffers of all objects after each group of four cells, keeping old ones until new were
+    ready. Now the old map is freed first, a blocking dialog shows progress, cells load with the
+    layers hidden and are handed over once; the WebGL check waits for the buffers. Agreed: an
+    object being drawn or a save in flight at that moment may be lost.
+  - **Z5/Z6 (2026-12-01):** the next 1M attempt crashed the API (`heap limit … out of memory`
+    at ~2 GB) building four zoomed-out cells as records at once, and `node --watch` then waited
+    with the API down (empty map, 500 on `/changes`). Now cells are built through a cursor
+    (20,000 rows per fetch) into `ElementEncoder` pieces and `gzipChunks`; a cell being built is
+    shared; at most 2 builds at once; the API container restarts on a crash (`start` +
+    `restart: unless-stopped`, no `--watch`).
+  - Measured (worker log, product owner's stack): import of 100,000 objects in 87 s; import of
+    1,000,000 objects in 1,109 s (5,000 block definitions; 37,932 self-intersecting rings kept as
+    linework). Browser and API memory and timings at 1M: not reported yet.
+  - Verified here: typecheck (packages, web, API), 580 unit tests, 40 API integration tests (PGlite;
+    the cell route through the cursor), lint (0 errors), dependency check, web build. e2e not run.
+  - Documentation updated: performance spec (§6 new; H, P, S, T, V, Y, §4 annotated),
+    system architecture, project status, import spec §4, text spec, CLAUDE.md, READMEs.
+
 - 2026-11-29: Knowledge cleaned up after the revision. Every spec starts with the same block:
   status, code paths, tests (paths checked to exist). Import spec: finished "implementation steps"
   removed, "uploaded files kept 5 days" corrected (deleted at once). Performance spec: status per

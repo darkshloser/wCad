@@ -5,6 +5,7 @@
 // Proprietary and confidential. Unauthorized copying, use, modification or distribution
 // is prohibited. See the LICENSE file at the root of this repository.
 
+import { EXPERIMENT_NO_TILES, cellPrepMode } from '../experiment.ts';
 import { type BBox, bboxesIntersect } from '@wcad/geo-core';
 import {
   ELEMENTS_FORMAT_VERSION,
@@ -19,6 +20,7 @@ import type { BlockDefinitionData } from '../map/rules/blockDraw.ts';
 import { type ChangesResult, StaleProjectError, type WorkingSetResult, type WorkingSetSource } from '../map/rules/workingSetPlan.ts';
 import { type Api, ApiError, apiTimings } from './api.ts';
 import { type CellStore, mergeDelta, storedCellKey } from './cellStore.ts';
+import { preparedRecords } from './cellPrep/records.ts';
 import { ElementFetcher } from './elementFetch.ts';
 
 /**
@@ -65,8 +67,9 @@ export class RemoteStore implements GeometryStore, WorkingSetSource {
     z: number,
     x: number,
     y: number,
-    opts: { v: string; e: string; lod: number; bbox: BBox; signal?: AbortSignal },
+    opts: { v: string; e: string; lod: number; bbox: BBox; signal?: AbortSignal; prepare?: { tolerance: number; rings: boolean } },
   ): Promise<WorkingSetResult | null> {
+    const mode = cellPrepMode();
     const key = storedCellKey(this.#projectId, opts.e, z, x, y, opts.lod);
     const kept = await this.#fromKept(key, opts.v, opts.bbox);
     if (kept) return kept;
@@ -75,10 +78,12 @@ export class RemoteStore implements GeometryStore, WorkingSetSource {
       {
         // `f`: the element format — a browser never reuses a cell kept in an older one.
         url: this.#api.url(
-          `${this.#path(`cells/${z}/${x}/${y}`)}?v=${encodeURIComponent(opts.v)}&e=${encodeURIComponent(opts.e)}&f=${ELEMENTS_FORMAT_VERSION}`,
+          // EXPERIMENT `&x=all`: a new address, so cells the browser kept as "too many" are not reused.
+          `${this.#path(`cells/${z}/${x}/${y}`)}?v=${encodeURIComponent(opts.v)}&e=${encodeURIComponent(opts.e)}&f=${ELEMENTS_FORMAT_VERSION}${EXPERIMENT_NO_TILES ? '&x=all' : ''}`,
         ),
         token: await this.#api.token(),
         method: 'GET',
+        ...(mode !== 'off' && opts.prepare ? { prepare: { ...opts.prepare, engine: mode } } : {}),
       },
       opts.signal,
     );
@@ -88,6 +93,12 @@ export class RemoteStore implements GeometryStore, WorkingSetSource {
       throw new ApiError(r.status, r.code, r.message);
     }
     if (!r.stats.browserCache) apiTimings.record(r.stats.totalMs);
+    if (r.prepared) {
+      // EXPERIMENT: not kept in IndexedDB (that would build every object's coordinates).
+      const t0 = performance.now();
+      const elements = preparedRecords(r.prepared, this.#projectId);
+      return { truncated: r.truncated, elements, prepared: r.prepared, recordsMs: performance.now() - t0, stats: r.stats };
+    }
     for (const e of r.elements) (e as { projectId: string }).projectId = this.#projectId;
     if (!r.truncated) void this.#cells?.put({ key, projectId: this.#projectId, v: opts.v, elements: r.elements });
     return { truncated: r.truncated, elements: r.elements, stats: r.stats };

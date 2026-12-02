@@ -132,6 +132,22 @@ export class PostgresStore implements GeometryStore {
     bbox: BBox,
     opts: { limit: number; lod: LodLevel },
   ): Promise<{ truncated: boolean; elements: ElementRecord[] }> {
+    const elements: ElementRecord[] = [];
+    const r = await this.cellStream(projectId, bbox, opts, (batch) => void elements.push(...batch));
+    return { truncated: r.truncated, elements: r.truncated ? [] : elements };
+  }
+
+  /**
+   * A cell's objects in batches of `batchSize`, through a cursor, so a cell of a million objects
+   * never sits in memory as records all at once. Must run inside a transaction (the API's
+   * per-request transaction). `onBatch` may be async; the next batch is read after it finished.
+   */
+  async cellStream(
+    projectId: string,
+    bbox: BBox,
+    opts: { limit: number; lod: LodLevel; batchSize?: number },
+    onBatch: (elements: ElementRecord[]) => void | Promise<void>,
+  ): Promise<{ truncated: boolean; count: number }> {
     const params: unknown[] = [projectId, bbox[0], bbox[1], bbox[2], bbox[3], this.#srid];
     const where = 'project_id = $1 AND deleted_at IS NULL AND geom && ST_MakeEnvelope($2, $3, $4, $5, $6)';
     const limit = Math.max(0, Math.floor(opts.limit));
@@ -139,20 +155,44 @@ export class PostgresStore implements GeometryStore {
       `SELECT count(*)::int AS n FROM (SELECT 1 FROM elements WHERE ${where} LIMIT ${limit + 1}) s`,
       params,
     );
-    if ((counted.rows[0]?.n ?? 0) > limit) return { truncated: true, elements: [] };
+    if ((counted.rows[0]?.n ?? 0) > limit) return { truncated: true, count: 0 };
     const column = LOD_COLUMNS[opts.lod];
     // Interpolated identifier from a fixed internal map, never user input.
     if (!/^geom(_lod[123])?$/.test(column)) throw new Error(`Unknown LOD column ${column}`);
     const exact = `kind IN (${kindToCode('arc')}, ${kindToCode('circle')}) OR ${column} IS NULL`;
     const geom = opts.lod === 0 ? 'geom' : `CASE WHEN ${exact} THEN geom ELSE ${column} END`;
     const z = opts.lod === 0 ? 'z_values' : `CASE WHEN ${exact} THEN z_values ELSE NULL END`;
-    const { rows } = await this.#pool.query(
-      `SELECT id::text, project_id::text, layer_id::text, kind, srid, params, text, block_id::text AS block_id, transform, block_ref, version,
-              encode(ST_AsEWKB(${geom}), 'hex') AS geom_hex, ${z} AS z_values, (CASE WHEN kind = 7 THEN bbox ELSE Box2D(geom) END)::text AS bbox_text
-         FROM elements WHERE ${where}`,
-      params,
-    );
-    return { truncated: false, elements: rows.map(rowToRecord) };
+    const batchSize = Math.max(1, Math.floor(opts.batchSize ?? 20_000));
+    const cursor = `wcad_cell_${++cursorSeq}`;
+    // A cursor lives in one transaction on one connection: inside the API's request transaction
+    // this is a savepoint on the same connection; on a plain pool, a transaction of its own.
+    const client = await this.#pool.connect();
+    await client.query('BEGIN');
+    let ok = false;
+    try {
+      await client.query(
+        `DECLARE ${cursor} NO SCROLL CURSOR FOR
+         SELECT id::text, project_id::text, layer_id::text, kind, srid, params, text, block_id::text AS block_id, transform, block_ref, version,
+                encode(ST_AsEWKB(${geom}), 'hex') AS geom_hex, ${z} AS z_values, (CASE WHEN kind = 7 THEN bbox ELSE Box2D(geom) END)::text AS bbox_text
+           FROM elements WHERE ${where}`,
+        params,
+      );
+      let count = 0;
+      for (;;) {
+        const { rows } = await client.query(`FETCH FORWARD ${batchSize} FROM ${cursor}`);
+        if (rows.length === 0) break;
+        count += rows.length;
+        await onBatch(rows.map(rowToRecord));
+        if (rows.length < batchSize) break;
+      }
+      await client.query(`CLOSE ${cursor}`);
+      await client.query('COMMIT');
+      ok = true;
+      return { truncated: false, count };
+    } finally {
+      if (!ok) await client.query('ROLLBACK').catch(() => undefined);
+      client.release();
+    }
   }
 
   async workingSet(
@@ -622,6 +662,9 @@ function parseBox2d(text: string | null): BBox | null {
   if (!m) return null;
   return [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
 }
+
+/** Names cursors uniquely within a connection's transaction. */
+let cursorSeq = 0;
 
 function rowToRecord(row: Record<string, unknown>): ElementRecord {
   const coords = decodeCoords(row['geom_hex'] as string, (row['z_values'] as number[] | null) ?? null);

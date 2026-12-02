@@ -64,6 +64,8 @@ import { textStyleFunction } from './engine/texts.ts';
 import { ViewLoader } from './engine/viewLoader.ts';
 import { watchWebGL } from './engine/webgl.ts';
 import { WorkingCopy } from './engine/workingCopy.ts';
+import { DrawOnce, type DrawingState } from './engine/drawOnce.ts';
+import { EXPERIMENT_NO_TILES } from '../experiment.ts';
 
 export type { ToolName } from './rules/toolRules.ts';
 export type { SnapState } from './engine/snapper.ts';
@@ -98,6 +100,8 @@ export interface EngineEvents {
   onGraphicsFallback?(): void;
   /** Snapping on/off and the status-bar text (snapping spec §5, §8). */
   onSnapState(state: SnapState): void;
+  /** EXPERIMENT (engine/drawOnce.ts): the new map is loading or drawing (block input); null when done. */
+  onDrawing?(state: DrawingState | null): void;
 }
 
 export interface EngineOptions {
@@ -175,6 +179,13 @@ export class CadEngine {
   #webgl = false;
   readonly #highlightSource = new VectorSource<Feature>();
   #textLayer: VectorLayer<VectorSource<Feature>>;
+  /** EXPERIMENT: the first load is drawn in one step (engine/drawOnce.ts). */
+  readonly #drawOnce = new DrawOnce({
+    map: () => this.#map,
+    layers: () => [this.#workingLayer, this.#textLayer],
+    objects: () => this.#working.size,
+    onState: (state) => this.#events.onDrawing?.(state),
+  });
   #highlightLayer: VectorLayer<VectorSource<Feature>>;
   #sketchSource = new VectorSource<Feature>();
   #draw: Draw | null = null;
@@ -249,6 +260,8 @@ export class CadEngine {
       onStatus: (m) => this.#events.onStatus(m),
       toolGuide: () => TOOL_GUIDE[this.#tool],
       onRemoteReload: () => this.#events.onRemoteReload?.(),
+      onCellProgress: (done, total) => this.#drawOnce.progress(done, total),
+      onLoadEnd: () => this.#drawOnce.loadEnded(),
     });
     this.#snap = new Snapper({
       map: () => this.#map,
@@ -306,6 +319,7 @@ export class CadEngine {
         isHighlighted: (id) => id === this.#hoverId || id === this.#menuTargetId,
       }),
       declutter: false,
+      visible: !this.#drawOnce.hidden,
     });
     const sketchLayer = new VectorLayer({
       source: this.#sketchSource,
@@ -328,7 +342,8 @@ export class CadEngine {
       this.#scheme = createTileScheme(this.#crsCode, backdrop.projectExtent as [number, number, number, number], {
         maxZoom: 24,
       });
-      this.#backdropLayer = createBackdropLayer({
+      // EXPERIMENT: no backdrop tiles at all (the scheme above is still needed for cells).
+      if (!EXPERIMENT_NO_TILES) this.#backdropLayer = createBackdropLayer({
           scheme: this.#scheme,
           projectId: this.#projectId,
           tileServiceUrl: backdrop.tileServiceUrl,
@@ -346,7 +361,7 @@ export class CadEngine {
           // Tiles the editable cells already draw are not requested (spec T).
           drawnByCells: (z, x, y) => this.#view.tileDrawnByCells({ z, x, y }),
         });
-      layers.push(this.#backdropLayer);
+      if (this.#backdropLayer) layers.push(this.#backdropLayer);
     }
 
     this.#workingLayer.setZIndex(WORKING_Z);
@@ -418,6 +433,7 @@ export class CadEngine {
 
     this.setTool(DEFAULT_TOOL);
     this.#snap.emitState();
+    this.#drawOnce.start();
     void this.#view.now();
     this.#poller.start();
   }
@@ -463,7 +479,7 @@ export class CadEngine {
   }
 
   setBasemapVisible(visible: boolean): void {
-    this.#basemap.setVisible(visible);
+    this.#basemap.setVisible(visible && !EXPERIMENT_NO_TILES); // EXPERIMENT: no basemap tiles
   }
 
   /** Read-only roles (Viewer, Geometry viewer): drawing tools and deleting are unavailable. */
@@ -568,6 +584,11 @@ export class CadEngine {
   }
 
   /** Clears the selection and its highlight. */
+  /** EXPERIMENT (draw once): the selection of the previous map, for objects this one holds. */
+  restoreSelection(ids: readonly string[]): void {
+    this.#setSelection(new Set(ids.filter((id) => this.#working.records.has(id))));
+  }
+
   clearSelection(): void {
     this.#setSelection(new Set());
   }
@@ -666,6 +687,15 @@ export class CadEngine {
     this.#perf.stop();
     this.#poller.stop();
     this.#view.dispose();
+    this.#drawOnce.dispose();
+    // EXPERIMENT (draw once): free the old map before the next one loads — its objects, and the
+    // layers' drawing buffers (WebGL) — instead of leaving them for the garbage collector.
+    try {
+      this.#working.clear();
+      for (const layer of this.#map.getAllLayers()) layer.dispose();
+    } catch (err) {
+      console.warn('[wcad] map clean-up:', err);
+    }
     document.removeEventListener('keydown', this.#onKeyDown);
     document.removeEventListener('keyup', this.#onKeyUp);
     window.removeEventListener('blur', this.#onWindowBlur);
@@ -746,6 +776,7 @@ export class CadEngine {
           style: WORKING_FLAT_STYLE,
           // Hit testing is done from geometry (#hitAt), never read back from the GPU.
           disableHitDetection: true,
+          visible: !this.#drawOnce.hidden,
         });
         this.#watchWebGL(layer);
         return layer;
@@ -754,7 +785,7 @@ export class CadEngine {
         this.#webgl = false;
       }
     }
-    return new VectorLayer({ source: this.#working.source, style: this.#styleFor });
+    return new VectorLayer({ source: this.#working.source, style: this.#styleFor, visible: !this.#drawOnce.hidden });
   }
 
   /** WebGL drew nothing for objects in view (engine/webgl.ts): fall back to the 2D canvas. */
@@ -763,7 +794,8 @@ export class CadEngine {
       render: () => this.#map?.render(),
       layer,
       isCurrent: () => this.#workingLayer === layer,
-      objectsInView: () => this.#working.source.getFeaturesInExtent([...this.#viewExtent()]).length > 0,
+      // Stops at the first object found (listing a million objects per frame was itself costly).
+      objectsInView: () => this.#working.source.forEachFeatureInExtent([...this.#viewExtent()], () => true) === true,
       onFail: () => {
         this.setWebGL(false);
         this.#events.onGraphicsFallback?.();
@@ -1071,6 +1103,7 @@ export class CadEngine {
   };
 
   #onKeyDown = (e: KeyboardEvent): void => {
+    if (this.#drawOnce.busy) return; // EXPERIMENT: no input while the new map loads and draws
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (e.key === 'Alt' && isDrawingTool(this.#tool)) {
       // Held Alt suspends snapping (spec §5). preventDefault stops the browser menu taking focus.

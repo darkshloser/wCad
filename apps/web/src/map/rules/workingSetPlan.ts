@@ -20,12 +20,16 @@ export interface LoadStats {
   /** From the browser's cache or local storage: no server work (spec Q). */
   readonly browserCache?: boolean;
   readonly serverCache?: 'hit' | 'miss' | null;
+  readonly transferMs?: number;
 }
 
 export interface WorkingSetResult {
   readonly truncated: boolean;
   readonly elements: readonly ElementRecord[];
   readonly stats?: LoadStats;
+  /** EXPERIMENT: the cell prepared for drawing in the worker (data/cellPrep), and the records' build time. */
+  readonly prepared?: import('../../data/cellPrep/format.ts').PreparedCell;
+  readonly recordsMs?: number;
 }
 
 export interface ChangesResult {
@@ -51,7 +55,7 @@ export interface WorkingSetSource {
     z: number,
     x: number,
     y: number,
-    opts: { v: string; e: string; lod: number; bbox: BBox; signal?: AbortSignal },
+    opts: { v: string; e: string; lod: number; bbox: BBox; signal?: AbortSignal; prepare?: { tolerance: number; rings: boolean } },
   ): Promise<WorkingSetResult | null>;
 }
 

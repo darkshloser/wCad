@@ -6,6 +6,8 @@
 // is prohibited. See the LICENSE file at the root of this repository.
 
 import { ELEMENTS_MEDIA_TYPE, type ElementRecord, decodeElements } from '@wcad/store-contract';
+import type { PreparedCell } from './cellPrep/format.ts';
+import { type PrepOptions, prepareCell } from './cellPrep/prepare.ts';
 
 /**
  * Fetching and decoding the working copy (knowledge/performance-and-sync-spec.md, item I). The
@@ -19,6 +21,8 @@ export interface ElementFetchRequest {
   /** GET for cells (cacheable by address, performance spec S); POST with `body` otherwise. */
   readonly method?: 'GET' | 'POST';
   readonly body?: unknown;
+  /** EXPERIMENT: prepare the cell for drawing here (cellPrep/) instead of decoding records. */
+  readonly prepare?: PrepOptions;
 }
 
 export interface ElementFetchStats {
@@ -35,10 +39,19 @@ export interface ElementFetchStats {
   readonly browserCache: boolean;
   /** The server's cell cache: hit, miss, or null when not a cell. */
   readonly serverCache: 'hit' | 'miss' | null;
+  /** EXPERIMENT: from the worker posting the result to the main thread receiving it, in ms. */
+  readonly transferMs?: number;
 }
 
 export type ElementFetchResult =
-  | { readonly ok: true; readonly truncated: boolean; readonly elements: ElementRecord[]; readonly stats: ElementFetchStats }
+  | {
+      readonly ok: true;
+      readonly truncated: boolean;
+      /** Empty when `prepared` is there. */
+      readonly elements: ElementRecord[];
+      readonly prepared?: PreparedCell;
+      readonly stats: ElementFetchStats;
+    }
   | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string };
 
 export const ABORTED: ElementFetchResult = { ok: false, status: 0, code: 'aborted', message: 'Cancelled: the view moved on.' };
@@ -78,20 +91,22 @@ export async function fetchElements(req: ElementFetchRequest, signal?: AbortSign
     return signal?.aborted ? ABORTED : { ok: false, status: 0, code: 'unreachable', message: 'The download was interrupted.' };
   }
   const d0 = performance.now();
-  const batch = decodeElements(buffer);
+  const prepared = req.prepare ? await prepareCell(new Uint8Array(buffer), req.prepare) : null;
+  const batch = prepared ? { truncated: prepared.truncated, elements: [] } : decodeElements(buffer);
   const t1 = performance.now();
   const timing = parseServerTiming(res.headers.get('server-timing'));
   return {
     ok: true,
     truncated: batch.truncated,
     elements: batch.elements as ElementRecord[],
+    ...(prepared ? { prepared } : {}),
     stats: {
       totalMs: t1 - t0,
       serverMs: timing['total'] ?? null,
       dbMs: timing['db'] ?? null,
       decodeMs: t1 - d0,
       bytes: buffer.byteLength,
-      objects: batch.elements.length,
+      objects: prepared ? prepared.count : batch.elements.length,
       browserCache: fromBrowserCache(res.url || req.url),
       serverCache: ((h) => (h === 'hit' || h === 'miss' ? h : null))(res.headers.get('x-wcad-cache')),
     },
@@ -140,10 +155,12 @@ export class ElementFetcher {
     if (typeof Worker === 'undefined') return;
     try {
       this.#worker = new Worker(new URL('./elementWorker.ts', import.meta.url), { type: 'module' });
-      this.#worker.onmessage = (e: MessageEvent<{ id: number; result: ElementFetchResult }>) => {
+      this.#worker.onmessage = (e: MessageEvent<{ id: number; result: ElementFetchResult; sentAt: number }>) => {
         const done = this.#pending.get(e.data.id);
         this.#pending.delete(e.data.id);
-        done?.(e.data.result);
+        const r = e.data.result;
+        const transferMs = performance.timeOrigin + performance.now() - e.data.sentAt;
+        done?.(r.ok ? { ...r, stats: { ...r.stats, transferMs } } : r);
       };
       this.#worker.onerror = () => {
         // A worker that failed to start: fail what is in flight, then work on this thread.
