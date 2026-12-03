@@ -11,295 +11,299 @@
 name: wcad
 
 services:
-  postgis:
-    image: postgis/postgis:16-3.4
-    environment:
-      POSTGRES_DB: ${POSTGRES_DB:-wcad}
-      POSTGRES_USER: ${POSTGRES_USER:-wcad}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wcad_dev_password}
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-      - ./docker/postgis/init.sql:/docker-entrypoint-initdb.d/10-init.sql:ro
-    ports:
-      - "${POSTGRES_PORT:-5432}:5432"
-    healthcheck:
-      # Healthy = accepting connections AND Keycloak's own database ("keycloak") exists; it is
-      # created here when missing (first start, or after `wcad.ps1 keycloak-reset`). A separate
-      # database, not schema: identity data stays apart from drawing data but shares the server
-      # and its backups. init.sql can't do this (it runs only on an empty data directory), and a
-      # one-shot init container proved fragile (`up` could hang waiting for it).
-      test:
-        - CMD-SHELL
-        - >-
-          pg_isready -U ${POSTGRES_USER:-wcad} -d ${POSTGRES_DB:-wcad} &&
-          { psql -U ${POSTGRES_USER:-wcad} -d ${POSTGRES_DB:-wcad} -tAc "SELECT 1 FROM pg_database WHERE datname = 'keycloak'" | grep -q 1 ||
-          psql -U ${POSTGRES_USER:-wcad} -d ${POSTGRES_DB:-wcad} -qc "CREATE DATABASE keycloak"; }
-      interval: 5s
-      timeout: 5s
-      retries: 20
+    postgis:
+        image: postgis/postgis:16-3.4
+        environment:
+            POSTGRES_DB: ${POSTGRES_DB:-wcad}
+            POSTGRES_USER: ${POSTGRES_USER:-wcad}
+            POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wcad_dev_password}
+        volumes:
+            - pgdata:/var/lib/postgresql/data
+            - ./docker/postgis/init.sql:/docker-entrypoint-initdb.d/10-init.sql:ro
+        ports:
+            - "${POSTGRES_PORT:-5432}:5432"
+        healthcheck:
+            # Healthy = accepting connections AND Keycloak's own database ("keycloak") exists; it is
+            # created here when missing (first start, or after `wcad.ps1 keycloak-reset`). A separate
+            # database, not schema: identity data stays apart from drawing data but shares the server
+            # and its backups. init.sql can't do this (it runs only on an empty data directory), and a
+            # one-shot init container proved fragile (`up` could hang waiting for it).
+            test:
+                - CMD-SHELL
+                - >-
+                    pg_isready -U ${POSTGRES_USER:-wcad} -d ${POSTGRES_DB:-wcad} &&
+                    { psql -U ${POSTGRES_USER:-wcad} -d ${POSTGRES_DB:-wcad} -tAc "SELECT 1 FROM pg_database WHERE datname = 'keycloak'" | grep -q 1 ||
+                    psql -U ${POSTGRES_USER:-wcad} -d ${POSTGRES_DB:-wcad} -qc "CREATE DATABASE keycloak"; }
+            interval: 5s
+            timeout: 5s
+            retries: 20
 
-  # Valkey, not Redis. Redis left BSD in March 2024 (RSALv2/SSPL, plus AGPLv3 from Redis 8),
-  # none of which sits comfortably under a commercially licensed product. Valkey is the Linux
-  # Foundation fork of Redis 7.2.4, still BSD-3-Clause and wire-compatible.
-  # See THIRD-PARTY-LICENSES.md.
-  valkey:
-    image: valkey/valkey:8.1-alpine
-    command: ["valkey-server", "--appendonly", "yes"]
-    volumes:
-      - valkeydata:/data
-    ports:
-      - "${VALKEY_PORT:-6379}:6379"
-    healthcheck:
-      test: ["CMD", "valkey-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
+    # Valkey, not Redis. Redis left BSD in March 2024 (RSALv2/SSPL, plus AGPLv3 from Redis 8),
+    # none of which sits comfortably under a commercially licensed product. Valkey is the Linux
+    # Foundation fork of Redis 7.2.4, still BSD-3-Clause and wire-compatible.
+    # See THIRD-PARTY-LICENSES.md.
+    valkey:
+        image: valkey/valkey:8.1-alpine
+        command: ["valkey-server", "--appendonly", "yes"]
+        volumes:
+            - valkeydata:/data
+        ports:
+            - "${VALKEY_PORT:-6379}:6379"
+        healthcheck:
+            test: ["CMD", "valkey-cli", "ping"]
+            interval: 5s
+            timeout: 3s
+            retries: 20
 
-  # Object storage is a plain mounted volume behind the ObjectStore interface.
-  #
-  # MinIO was the obvious choice and is deliberately not used: it is AGPL-3.0, and the project
-  # was archived in April 2026 after entering maintenance mode. For a single on-premise install
-  # a filesystem volume is simpler to run and to back up than an object store. If S3 semantics
-  # become necessary (horizontally scaling the tile cold cache), add SeaweedFS (Apache-2.0)
-  # as an ObjectStore adapter rather than reintroducing MinIO.
+    # Object storage is a plain mounted volume behind the ObjectStore interface.
+    #
+    # MinIO was the obvious choice and is deliberately not used: it is AGPL-3.0, and the project
+    # was archived in April 2026 after entering maintenance mode. For a single on-premise install
+    # a filesystem volume is simpler to run and to back up than an object store. If S3 semantics
+    # become necessary (horizontally scaling the tile cold cache), add SeaweedFS (Apache-2.0)
+    # as an ObjectStore adapter rather than reintroducing MinIO.
 
-  # Identity provider (knowledge/access-control-spec.md §1), development mode, storing its data in
-  # the "keycloak" database above. The wCAD realm is imported on first start from
-  # docker/keycloak/realm. Admin console: http://localhost:8080/admin (see README).
-  #
-  # KC_HOSTNAME pins the issuer to the URL the BROWSER uses, so tokens validate the same way in
-  # the API (which fetches keys over the internal network via the backchannel).
-  keycloak:
-    image: quay.io/keycloak/keycloak:26.0.7
-    command: ["start-dev", "--import-realm"]
-    depends_on:
-      postgis:
-        condition: service_healthy  # includes "the keycloak database exists" (see postgis)
-    environment:
-      KC_DB: postgres
-      KC_DB_URL: jdbc:postgresql://postgis:5432/keycloak
-      KC_DB_USERNAME: ${POSTGRES_USER:-wcad}
-      KC_DB_PASSWORD: ${POSTGRES_PASSWORD:-wcad_dev_password}
-      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
-      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
-      KC_HOSTNAME: http://localhost:${KEYCLOAK_PORT:-8080}
-      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
-      KC_HTTP_ENABLED: "true"
-      KC_HEALTH_ENABLED: "true"
-      # Substituted into the realm import (client secret of the API's service account).
-      WCAD_API_CLIENT_SECRET: ${WCAD_API_CLIENT_SECRET:-wcad-api-dev-secret}
-      # Development only: the tile benchmark's service account (tools/bench/benchAuth.ts).
-      WCAD_BENCH_CLIENT_SECRET: ${WCAD_BENCH_CLIENT_SECRET:-wcad-bench-dev-secret}
-    ports:
-      - "${KEYCLOAK_PORT:-8080}:8080"
-    volumes:
-      - ./docker/keycloak/realm:/opt/keycloak/data/import:ro
-    healthcheck:
-      # The image has no curl: speak HTTP over bash's /dev/tcp to the management port.
-      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
-      interval: 10s
-      timeout: 5s
-      retries: 30
-      start_period: 30s
+    # Identity provider (knowledge/access-control-spec.md §1), development mode, storing its data in
+    # the "keycloak" database above. The wCAD realm is imported on first start from
+    # docker/keycloak/realm. Admin console: http://localhost:8080/admin (see README).
+    #
+    # KC_HOSTNAME pins the issuer to the URL the BROWSER uses, so tokens validate the same way in
+    # the API (which fetches keys over the internal network via the backchannel).
+    keycloak:
+        image: quay.io/keycloak/keycloak:26.0.7
+        command: ["start-dev", "--import-realm"]
+        depends_on:
+            postgis:
+                condition: service_healthy # includes "the keycloak database exists" (see postgis)
+        environment:
+            KC_DB: postgres
+            KC_DB_URL: jdbc:postgresql://postgis:5432/keycloak
+            KC_DB_USERNAME: ${POSTGRES_USER:-wcad}
+            KC_DB_PASSWORD: ${POSTGRES_PASSWORD:-wcad_dev_password}
+            KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
+            KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+            KC_HOSTNAME: http://localhost:${KEYCLOAK_PORT:-8080}
+            KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+            KC_HTTP_ENABLED: "true"
+            KC_HEALTH_ENABLED: "true"
+            # Substituted into the realm import (client secret of the API's service account).
+            WCAD_API_CLIENT_SECRET: ${WCAD_API_CLIENT_SECRET:-wcad-api-dev-secret}
+            # Development only: the tile benchmark's service account (tools/bench/benchAuth.ts).
+            WCAD_BENCH_CLIENT_SECRET: ${WCAD_BENCH_CLIENT_SECRET:-wcad-bench-dev-secret}
+        ports:
+            - "${KEYCLOAK_PORT:-8080}:8080"
+        volumes:
+            - ./docker/keycloak/realm:/opt/keycloak/data/import:ro
+        healthcheck:
+            # The image has no curl: speak HTTP over bash's /dev/tcp to the management port.
+            test:
+                [
+                    "CMD-SHELL",
+                    "exec 3<>/dev/tcp/localhost/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q UP <&3",
+                ]
+            interval: 10s
+            timeout: 5s
+            retries: 30
+            start_period: 30s
 
-  web:
-    build:
-      context: .
-      dockerfile: docker/web.Dockerfile
-      target: dev
-    ports:
-      - "${WEB_PORT:-5173}:5173"
-    volumes:
-      - .:/app
-      - web_node_modules:/app/node_modules
-    environment:
-      # Same-origin: the dev server forwards /api and /tile-service (apps/web/vite.config.ts).
-      VITE_API_URL: /api
-      VITE_TILE_SERVICE_URL: /tile-service
-      API_PROXY_TARGET: http://api:3000
-      TILES_PROXY_TARGET: http://tiles:3001
-      # The token call goes through /idp too; sign-in pages stay on Keycloak (VITE_OIDC_AUTHORITY).
-      VITE_OIDC_TOKEN_URL: /idp/realms/wcad/protocol/openid-connect/token
-      IDP_PROXY_TARGET: http://keycloak:8080
-      VITE_OIDC_AUTHORITY: http://localhost:${KEYCLOAK_PORT:-8080}/realms/wcad
-      VITE_OIDC_CLIENT_ID: wcad-web
-    command: pnpm --filter @wcad/web dev
+    web:
+        build:
+            context: .
+            dockerfile: docker/web.Dockerfile
+            target: dev
+        ports:
+            - "${WEB_PORT:-5173}:5173"
+        volumes:
+            - .:/app
+            - web_node_modules:/app/node_modules
+        environment:
+            # Same-origin: the dev server forwards /api and /tile-service (apps/web/vite.config.ts).
+            VITE_API_URL: /api
+            VITE_TILE_SERVICE_URL: /tile-service
+            API_PROXY_TARGET: http://api:3000
+            TILES_PROXY_TARGET: http://tiles:3001
+            # The token call goes through /idp too; sign-in pages stay on Keycloak (VITE_OIDC_AUTHORITY).
+            VITE_OIDC_TOKEN_URL: /idp/realms/wcad/protocol/openid-connect/token
+            IDP_PROXY_TARGET: http://keycloak:8080
+            VITE_OIDC_AUTHORITY: http://localhost:${KEYCLOAK_PORT:-8080}/realms/wcad
+            VITE_OIDC_CLIENT_ID: wcad-web
+        command: pnpm --filter @wcad/web dev
 
-  api:
-    build:
-      context: .
-      dockerfile: docker/api.Dockerfile
-      target: dev
-    # EXPERIMENT (2026-12-01): a crash (e.g. out of memory) ends the process and Docker starts it
-    # again, instead of `node --watch` waiting for a file change with the API down. Without
-    # --watch: restart the container after API changes (Windows did not reload anyway).
-    command: pnpm --filter @wcad/api start
-    restart: unless-stopped
-    depends_on:
-      postgis:
-        condition: service_healthy
-      valkey:
-        condition: service_healthy
-    ports:
-      - "${API_PORT:-3000}:3000"
-    volumes:
-      - .:/app
-      - api_node_modules:/app/node_modules
-      - objectstore:/var/lib/wcad/objects
-    environment:
-      OBJECT_STORE_PATH: /var/lib/wcad/objects
-      # The restricted role: row-level security applies to it (access-control spec §4).
-      DATABASE_URL: postgres://wcad_app:${WCAD_APP_DB_PASSWORD:-wcad_app_dev_password}@postgis:5432/${POSTGRES_DB:-wcad}
-      VALKEY_URL: redis://valkey:6379
-      PORT: 3000
-      WEB_ORIGIN: http://localhost:${WEB_PORT:-5173}
-      # Browsers reach the API through the web server's /api proxy (rate limits use X-Forwarded-For).
-      TRUST_PROXY: "1"
-      OIDC_ISSUER: http://localhost:${KEYCLOAK_PORT:-8080}/realms/wcad
-      OIDC_JWKS_URL: http://keycloak:8080/realms/wcad/protocol/openid-connect/certs
-      OIDC_AUDIENCE: wcad-api
-      KEYCLOAK_URL: http://keycloak:8080
-      KEYCLOAK_REALM: wcad
-      KEYCLOAK_CLIENT_ID: wcad-api
-      KEYCLOAK_CLIENT_SECRET: ${WCAD_API_CLIENT_SECRET:-wcad-api-dev-secret}
-      AUDIT_RETENTION_DAYS: ${AUDIT_RETENTION_DAYS:-365}
-      # Change log retention (performance spec O). Optional read replica for read routes (N):
-      # DATABASE_URL_REPLICA: postgres://wcad_app:...@replica:5432/wcad
-      CHANGE_RETENTION_DAYS: ${CHANGE_RETENTION_DAYS:-30}
-      # Import into the current project (knowledge/import-into-project-spec.md §2.7).
-      IMPORT_FILE_RETENTION_DAYS: ${IMPORT_FILE_RETENTION_DAYS:-5}
-      UPLOAD_INCOMPLETE_HOURS: ${UPLOAD_INCOMPLETE_HOURS:-4}
-      IMPORT_MAX_BYTES: ${IMPORT_MAX_BYTES:-4294967296}
-      IMPORT_DELETE_FILE_ON_SUCCESS: ${IMPORT_DELETE_FILE_ON_SUCCESS:-true}
+    api:
+        build:
+            context: .
+            dockerfile: docker/api.Dockerfile
+            target: dev
+        # EXPERIMENT (2026-12-01): a crash (e.g. out of memory) ends the process and Docker starts it
+        # again, instead of `node --watch` waiting for a file change with the API down. Without
+        # --watch: restart the container after API changes (Windows did not reload anyway).
+        command: pnpm --filter @wcad/api start
+        restart: unless-stopped
+        depends_on:
+            postgis:
+                condition: service_healthy
+            valkey:
+                condition: service_healthy
+        ports:
+            - "${API_PORT:-3000}:3000"
+        volumes:
+            - .:/app
+            - api_node_modules:/app/node_modules
+            - objectstore:/var/lib/wcad/objects
+        environment:
+            OBJECT_STORE_PATH: /var/lib/wcad/objects
+            # The restricted role: row-level security applies to it (access-control spec §4).
+            DATABASE_URL: postgres://wcad_app:${WCAD_APP_DB_PASSWORD:-wcad_app_dev_password}@postgis:5432/${POSTGRES_DB:-wcad}
+            VALKEY_URL: redis://valkey:6379
+            PORT: 3000
+            WEB_ORIGIN: http://localhost:${WEB_PORT:-5173}
+            # Browsers reach the API through the web server's /api proxy (rate limits use X-Forwarded-For).
+            TRUST_PROXY: "1"
+            OIDC_ISSUER: http://localhost:${KEYCLOAK_PORT:-8080}/realms/wcad
+            OIDC_JWKS_URL: http://keycloak:8080/realms/wcad/protocol/openid-connect/certs
+            OIDC_AUDIENCE: wcad-api
+            KEYCLOAK_URL: http://keycloak:8080
+            KEYCLOAK_REALM: wcad
+            KEYCLOAK_CLIENT_ID: wcad-api
+            KEYCLOAK_CLIENT_SECRET: ${WCAD_API_CLIENT_SECRET:-wcad-api-dev-secret}
+            AUDIT_RETENTION_DAYS: ${AUDIT_RETENTION_DAYS:-365}
+            # Change log retention (performance spec O). Optional read replica for read routes (N):
+            # DATABASE_URL_REPLICA: postgres://wcad_app:...@replica:5432/wcad
+            CHANGE_RETENTION_DAYS: ${CHANGE_RETENTION_DAYS:-30}
+            # Import into the current project (knowledge/import-into-project-spec.md §2.7).
+            IMPORT_FILE_RETENTION_DAYS: ${IMPORT_FILE_RETENTION_DAYS:-5}
+            UPLOAD_INCOMPLETE_HOURS: ${UPLOAD_INCOMPLETE_HOURS:-4}
+            IMPORT_MAX_BYTES: ${IMPORT_MAX_BYTES:-4294967296}
+            IMPORT_DELETE_FILE_ON_SUCCESS: ${IMPORT_DELETE_FILE_ON_SUCCESS:-true}
 
-  # Deployed separately from the API so heavy read traffic cannot starve edit traffic, and so
-  # it can be scaled by replica count alone. Reads from a replica when one is configured.
-  tiles:
-    build:
-      context: .
-      dockerfile: docker/tiles.Dockerfile
-      target: dev
-    depends_on:
-      postgis:
-        condition: service_healthy
-      valkey:
-        condition: service_healthy
-    ports:
-      - "${TILES_PORT:-3001}:3001"
-    volumes:
-      - .:/app
-      - tiles_node_modules:/app/node_modules
-      - objectstore:/var/lib/wcad/objects
-    environment:
-      DATABASE_URL: postgres://wcad_app:${WCAD_APP_DB_PASSWORD:-wcad_app_dev_password}@postgis:5432/${POSTGRES_DB:-wcad}
-      VALKEY_URL: redis://valkey:6379
-      TILE_CACHE_PATH: /var/lib/wcad/objects/tiles
-      WEB_ORIGIN: http://localhost:${WEB_PORT:-5173}
-      OIDC_ISSUER: http://localhost:${KEYCLOAK_PORT:-8080}/realms/wcad
-      OIDC_JWKS_URL: http://keycloak:8080/realms/wcad/protocol/openid-connect/certs
-      OIDC_AUDIENCE: wcad-api
-      PROJECT_SRID: ${PROJECT_SRID:-32635}
-      PORT: 3001
-      # Shared with the workers: protects /admin/prepare (zoomed-out tile preparation, spec L).
-      TILES_ADMIN_SECRET: ${TILES_ADMIN_SECRET:-wcad-tiles-dev-secret}
+    # Deployed separately from the API so heavy read traffic cannot starve edit traffic, and so
+    # it can be scaled by replica count alone. Reads from a replica when one is configured.
+    tiles:
+        build:
+            context: .
+            dockerfile: docker/tiles.Dockerfile
+            target: dev
+        depends_on:
+            postgis:
+                condition: service_healthy
+            valkey:
+                condition: service_healthy
+        ports:
+            - "${TILES_PORT:-3001}:3001"
+        volumes:
+            - .:/app
+            - tiles_node_modules:/app/node_modules
+            - objectstore:/var/lib/wcad/objects
+        environment:
+            DATABASE_URL: postgres://wcad_app:${WCAD_APP_DB_PASSWORD:-wcad_app_dev_password}@postgis:5432/${POSTGRES_DB:-wcad}
+            VALKEY_URL: redis://valkey:6379
+            TILE_CACHE_PATH: /var/lib/wcad/objects/tiles
+            WEB_ORIGIN: http://localhost:${WEB_PORT:-5173}
+            OIDC_ISSUER: http://localhost:${KEYCLOAK_PORT:-8080}/realms/wcad
+            OIDC_JWKS_URL: http://keycloak:8080/realms/wcad/protocol/openid-connect/certs
+            OIDC_AUDIENCE: wcad-api
+            PROJECT_SRID: ${PROJECT_SRID:-32635}
+            PORT: 3001
+            # Shared with the workers: protects /admin/prepare (zoomed-out tile preparation, spec L).
+            TILES_ADMIN_SECRET: ${TILES_ADMIN_SECRET:-wcad-tiles-dev-secret}
 
-  workers:
-    build:
-      context: .
-      dockerfile: docker/workers.Dockerfile
-      # The dev target carries pytest, so `wcad.ps1 test-workers` can run the Python suites
-      # against the real database without a second image.
-      target: dev
-    depends_on:
-      postgis:
-        condition: service_healthy
-      valkey:
-        condition: service_healthy
-    volumes:
-      - ./apps/workers:/app
-      - ./fixtures:/fixtures
-      # The TypeScript storage contract, read-only: the test cases shared with the TypeScript tests
-      # (test-data/: CSV parsing, text boxes) and kinds.ts, which the kind-code test compares.
-      - ./packages/store-contract:/store-contract:ro
-      # The baseline schema, read by `python -m wcad_workers.testdb` to build the test database.
-      - ./docker/postgis/init.sql:/init.sql:ro
-      # Read-only: the workers apply migrations but must never be able to edit them.
-      - ./docker/postgis/migrations:/migrations:ro
-      - objectstore:/var/lib/wcad/objects
-    environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-wcad}:${POSTGRES_PASSWORD:-wcad_dev_password}@postgis:5432/${POSTGRES_DB:-wcad}
-      VALKEY_URL: redis://valkey:6379
-      # So a finished import invalidates the tile service's cached project extents; without it a
-      # freshly imported project keeps the extent it had when the service last looked.
-      TILES_URL: http://tiles:3001
-      TILES_ADMIN_SECRET: ${TILES_ADMIN_SECRET:-wcad-tiles-dev-secret}
-      # Delete an import's uploaded file once it succeeded or was cancelled (import spec §2.7).
-      IMPORT_DELETE_FILE_ON_SUCCESS: ${IMPORT_DELETE_FILE_ON_SUCCESS:-true}
-      WEB_URL: http://localhost:${WEB_PORT:-5173}
-      PROJECT_SRID: ${PROJECT_SRID:-32635}
-      # Applied to the restricted wcad_app role by `python -m wcad_workers.migrate`.
-      WCAD_APP_DB_PASSWORD: ${WCAD_APP_DB_PASSWORD:-wcad_app_dev_password}
-    command: ["python", "-m", "wcad_workers.main", "worker"]
+    workers:
+        build:
+            context: .
+            dockerfile: docker/workers.Dockerfile
+            # The dev target carries pytest, so `wcad.ps1 test-workers` can run the Python suites
+            # against the real database without a second image.
+            target: dev
+        depends_on:
+            postgis:
+                condition: service_healthy
+            valkey:
+                condition: service_healthy
+        volumes:
+            - ./apps/workers:/app
+            - ./fixtures:/fixtures
+            # The TypeScript storage contract, read-only: the test cases shared with the TypeScript tests
+            # (test-data/: CSV parsing, text boxes) and kinds.ts, which the kind-code test compares.
+            - ./packages/store-contract:/store-contract:ro
+            # The baseline schema, read by `python -m wcad_workers.testdb` to build the test database.
+            - ./docker/postgis/init.sql:/init.sql:ro
+            # Read-only: the workers apply migrations but must never be able to edit them.
+            - ./docker/postgis/migrations:/migrations:ro
+            - objectstore:/var/lib/wcad/objects
+        environment:
+            DATABASE_URL: postgres://${POSTGRES_USER:-wcad}:${POSTGRES_PASSWORD:-wcad_dev_password}@postgis:5432/${POSTGRES_DB:-wcad}
+            VALKEY_URL: redis://valkey:6379
+            # So a finished import invalidates the tile service's cached project extents; without it a
+            # freshly imported project keeps the extent it had when the service last looked.
+            TILES_URL: http://tiles:3001
+            TILES_ADMIN_SECRET: ${TILES_ADMIN_SECRET:-wcad-tiles-dev-secret}
+            # Delete an import's uploaded file once it succeeded or was cancelled (import spec §2.7).
+            IMPORT_DELETE_FILE_ON_SUCCESS: ${IMPORT_DELETE_FILE_ON_SUCCESS:-true}
+            WEB_URL: http://localhost:${WEB_PORT:-5173}
+            PROJECT_SRID: ${PROJECT_SRID:-32635}
+            # Applied to the restricted wcad_app role by `python -m wcad_workers.migrate`.
+            WCAD_APP_DB_PASSWORD: ${WCAD_APP_DB_PASSWORD:-wcad_app_dev_password}
+        command: ["python", "-m", "wcad_workers.main", "worker"]
 
-  # One-shot test runner. The Docker socket is mounted because the integration suites use
-  # Testcontainers, which starts a real PostGIS container — running those inside a container
-  # requires access to the host daemon. Unit tests do not need it, but sharing one image keeps
-  # the tooling simple.
-  test:
-    build:
-      context: .
-      dockerfile: docker/node.Dockerfile
-      target: dev
-    depends_on:
-      postgis:
-        condition: service_healthy
-    volumes:
-      - .:/app
-      - test_node_modules:/app/node_modules
-      - /var/run/docker.sock:/var/run/docker.sock
-    environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-wcad}:${POSTGRES_PASSWORD:-wcad_dev_password}@postgis:5432/${POSTGRES_DB:-wcad}
-      VALKEY_URL: redis://valkey:6379
-      # The tile benchmark signs in as its own service account (tools/bench/benchAuth.ts).
-      KEYCLOAK_URL: http://keycloak:8080
-      WCAD_BENCH_CLIENT_SECRET: ${WCAD_BENCH_CLIENT_SECRET:-wcad-bench-dev-secret}
-      # Testcontainers publishes ports on the host, so reach them via the host gateway.
-      TESTCONTAINERS_HOST_OVERRIDE: host.docker.internal
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    command: pnpm test
-    profiles: ["tools"]
+    # One-shot test runner. The Docker socket is mounted because the integration suites use
+    # Testcontainers, which starts a real PostGIS container — running those inside a container
+    # requires access to the host daemon. Unit tests do not need it, but sharing one image keeps
+    # the tooling simple.
+    test:
+        build:
+            context: .
+            dockerfile: docker/node.Dockerfile
+            target: dev
+        depends_on:
+            postgis:
+                condition: service_healthy
+        volumes:
+            - .:/app
+            - test_node_modules:/app/node_modules
+            - /var/run/docker.sock:/var/run/docker.sock
+        environment:
+            DATABASE_URL: postgres://${POSTGRES_USER:-wcad}:${POSTGRES_PASSWORD:-wcad_dev_password}@postgis:5432/${POSTGRES_DB:-wcad}
+            VALKEY_URL: redis://valkey:6379
+            # The tile benchmark signs in as its own service account (tools/bench/benchAuth.ts).
+            KEYCLOAK_URL: http://keycloak:8080
+            WCAD_BENCH_CLIENT_SECRET: ${WCAD_BENCH_CLIENT_SECRET:-wcad-bench-dev-secret}
+            # Testcontainers publishes ports on the host, so reach them via the host gateway.
+            TESTCONTAINERS_HOST_OVERRIDE: host.docker.internal
+        extra_hosts:
+            - "host.docker.internal:host-gateway"
+        command: pnpm test
+        profiles: ["tools"]
 
-  # Playwright runs against the already-running web and tile services.
-  e2e:
-    # Must be the same version as @playwright/test in apps/web/package.json (pinned exactly): the
-    # image carries the browsers that version expects. Change both together.
-    image: mcr.microsoft.com/playwright:v1.48.2-jammy
-    working_dir: /app
-    depends_on:
-      - web
-      - tiles
-      - api
-      - keycloak
-    volumes:
-      - .:/app
-      - e2e_node_modules:/app/node_modules
-    environment:
-      # Sign-in redirects go to localhost URLs (they must match the Keycloak client), so inside this
-      # container localhost:5173/3000/3001/8080 are forwarded to the services by tools/e2e/forward.mjs.
-      WCAD_WEB_URL: http://localhost:5173
-      WCAD_TILES_URL: http://localhost:3001
-    # pnpm from npm, not corepack: the image's Node 20.18 ships a corepack whose npm signing keys
-    # are out of date ("Cannot find matching keyid"). Same version as package.json packageManager.
-    command: sh -c "node tools/e2e/forward.mjs & npm install -g --silent pnpm@9.12.0 && pnpm install && pnpm --filter @wcad/web exec playwright test"
-    profiles: ["tools"]
+    # Playwright runs against the already-running web and tile services.
+    e2e:
+        # Must be the same version as @playwright/test in apps/web/package.json (pinned exactly): the
+        # image carries the browsers that version expects. Change both together.
+        image: mcr.microsoft.com/playwright:v1.48.2-jammy
+        working_dir: /app
+        depends_on:
+            - web
+            - tiles
+            - api
+            - keycloak
+        volumes:
+            - .:/app
+            - e2e_node_modules:/app/node_modules
+        environment:
+            # Sign-in redirects go to localhost URLs (they must match the Keycloak client), so inside this
+            # container localhost:5173/3000/3001/8080 are forwarded to the services by tools/e2e/forward.mjs.
+            WCAD_WEB_URL: http://localhost:5173
+            WCAD_TILES_URL: http://localhost:3001
+        # pnpm from npm, not corepack: the image's Node 20.18 ships a corepack whose npm signing keys
+        # are out of date ("Cannot find matching keyid"). Same version as package.json packageManager.
+        command: sh -c "node tools/e2e/forward.mjs & npm install -g --silent pnpm@9.12.0 && pnpm install && pnpm --filter @wcad/web exec playwright test"
+        profiles: ["tools"]
 
 volumes:
-  pgdata:
-  valkeydata:
-  objectstore:
-  web_node_modules:
-  api_node_modules:
-  tiles_node_modules:
-  test_node_modules:
-  e2e_node_modules:
+    pgdata:
+    valkeydata:
+    objectstore:
+    web_node_modules:
+    api_node_modules:
+    tiles_node_modules:
+    test_node_modules:
+    e2e_node_modules:

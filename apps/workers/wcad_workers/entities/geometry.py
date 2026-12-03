@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .. import native
 from .model import DEFAULT_SAGITTA_TOLERANCE, MAX_ARC_SEGMENTS, MalformedEntity
 
 
@@ -44,8 +45,26 @@ def tessellate_arc(
     Samples an arc densely enough that the sagitta error stays under `tolerance`.
 
     Endpoints are produced from the angles exactly, not interpolated, so a tessellated arc always
-    starts and ends where its parametric definition says it does.
+    starts and ends where its parametric definition says it does. Runs in Rust when the checked
+    module is available (native.py), with the same result as tessellate_arc_py.
     """
+    if not (radius > 0):
+        raise MalformedEntity(f"arc radius must be positive, got {radius}")
+    mod = native.rust()
+    if mod is not None and native.mode() != "check":
+        return mod.tessellate_arc(cx, cy, radius, start_angle, end_angle, tolerance, MAX_ARC_SEGMENTS)
+    return tessellate_arc_py(cx, cy, radius, start_angle, end_angle, tolerance)
+
+
+def tessellate_arc_py(
+    cx: float,
+    cy: float,
+    radius: float,
+    start_angle: float,
+    end_angle: float,
+    tolerance: float = DEFAULT_SAGITTA_TOLERANCE,
+) -> list[tuple[float, float]]:
+    """The reference implementation of tessellate_arc (the Rust module must match it)."""
     if not (radius > 0):
         raise MalformedEntity(f"arc radius must be positive, got {radius}")
 

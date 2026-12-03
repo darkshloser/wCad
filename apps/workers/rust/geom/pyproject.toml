@@ -1,0 +1,12 @@
+# Builds the `wcad_geom` wheel with maturin (docker/workers.Dockerfile, stage `geom`).
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "wcad-geom"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.maturin]
+module-name = "wcad_geom"

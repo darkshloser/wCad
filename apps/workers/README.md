@@ -18,7 +18,10 @@ Run in the `workers` container: a PostgreSQL job queue, imports, and the schema 
 | `csv_import/` | CSV/TXT point import (import spec §8): `values.py` (rules shared with the browser), `rows.py`, `analyse.py`, `importing.py`, `jobs.py`. |
 | `reproject.py`, `crs.py` | Coordinate transformation (PROJ). |
 | `simplify.py` | Douglas–Peucker, bit-identical with geo-core. |
+| `native.py` | Chooses the Rust geometry module `wcad_geom` (`rust/geom`) when installed and identical to the Python code (checked at first use); `WCAD_RUST_GEOMETRY=auto|off|check`. |
+| `rust/geom/` | Rust (PyO3) version of `to_wkb`, `lod_geometries`, `bounds`, `simplify`, `tessellate_arc` and Python's `math.hypot`; built into the image by `docker/workers.Dockerfile` (stage `geom`). Change it together with the Python functions. |
 | `tiles_client.py`, `profiling.py` | Tile service calls after changes; memory profiling. |
 
-Tests: `tests/` (`.\wcad.ps1 test-workers`). `tests/conftest.py` finds the fixtures and the
+Tests: `tests/` (`.\wcad.ps1 test-workers`); `tests/test_native.py` compares the Rust module with
+the Python code (its parity tests run where the module is installed, i.e. in the container). `tests/conftest.py` finds the fixtures and the
 shared cases (`packages/store-contract/test-data`) both in a checkout and in the container.

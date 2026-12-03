@@ -1,0 +1,24 @@
+# Rust version of the import geometry helpers (knowledge/import-into-project-spec.md §5.3):
+# EWKB writing, Douglas-Peucker LODs, bounds, arc tessellation. A Python extension module
+# (`wcad_geom`), built into the workers image by docker/workers.Dockerfile. The Python code in
+# wcad_workers stays the reference; wcad_workers/native.py checks this module against it.
+[package]
+name = "wcad-geom"
+version = "0.1.0"
+edition = "2021"
+license = "LicenseRef-Geosoftware-Proprietary"
+publish = false
+
+[lib]
+name = "wcad_geom"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# MIT OR Apache-2.0. Pinned: the module is written against this API.
+pyo3 = { version = "=0.22.6", features = ["extension-module", "abi3-py312"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

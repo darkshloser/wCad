@@ -4,6 +4,29 @@ What each session changed, newest first. **Not needed at the start of a session*
 [project-status.md](project-status.md) for the current state; come here only for the history of a
 decision or a fix.
 
+- 2026-12-02: **Import geometry helpers in Rust** (import spec §5.3). After a review of where Rust
+  is low-risk (parsing, geometry, validation): the per-row geometry work of the import —
+  `to_wkb`, `lod_geometries` (three Douglas–Peucker LODs), `bounds`, `tessellate_arc` — has a
+  Rust twin, the PyO3 module `wcad_geom` (`apps/workers/rust/geom`), built as a wheel in a new
+  `geom` stage of `docker/workers.Dockerfile`.
+  - Why: this runs in Python for every row (several times per row for the LODs); it is pure
+    arithmetic with a byte-exact output, so it can be swapped without any change to what is stored.
+  - Safety: the Python code stays the reference. `wcad_workers/native.py` checks the module on
+    fixed cases at first use (bit for bit) and otherwise uses Python, with a warning;
+    `WCAD_RUST_GEOMETRY=auto|off|check`. sin/cos/acos come from the same C library as Python's;
+    `math.hypot` is *not* the C library's (CPython's own algorithm; glibc's differed in 172 of
+    200,000 random cases here), so the module carries a port of it, checked against Python's
+    3.10 `math.hypot` on 200,000 values in the sandbox.
+  - The import log now has `geometry (WKB, LODs) for N rows: X s (engine)` — the first per-phase
+    timing of the import.
+  - Verified here: the worker suites without the module (198 passed, 53 skipped; the new
+    `test_native.py` rules with a stand-in module). Not done here: compiling the Rust (no Rust
+    toolchain in the sandbox) — the first `docker compose build workers` does that, and the
+    parity tests in `test_native.py` run in the container.
+  - Same day, on the product owner's stack: the image built, `wcad_geom` 1 imports, and
+    `native.self_check` reports it identical to Python (Python 3.12).
+  - Licences: PyO3 and maturin (MIT / Apache-2.0) added to `THIRD-PARTY-LICENSES.md`.
+
 - 2026-12-01: **No-tiles experiment accepted** (started 2026-11-29; performance spec §6, Z1–Z6).
   Goal: find where drawing lost its responsiveness by drawing only the editable copy, at every
   zoom. The product owner tested 100K and then 1M objects in Chrome and accepted it.

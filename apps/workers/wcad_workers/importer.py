@@ -38,6 +38,7 @@ from typing import Any, Iterable, Iterator, Optional
 
 import psycopg
 
+from . import native
 from .dxf_text import DxfTextDecoder
 from .entities import MappedEntity, MappingReport, map_entities
 from .profiling import MemoryProfile
@@ -145,6 +146,14 @@ def lod_geometries(kind: str, coords: list[tuple[float, float]], srid: int) -> l
         needed = required - 1 if kind == "polygon" else required
         out.append(to_wkb(kind, reduced, srid) if distinct_vertices(reduced) >= needed else None)
     return out
+
+
+def geometry_row(kind: str, coords: list[tuple[float, float]], srid: int) -> tuple[bytes, list[Optional[bytes]]]:
+    """
+    The full geometry and its three LODs for one row: in Rust when the checked module is
+    available (native.py), otherwise — and as the reference — to_wkb and lod_geometries.
+    """
+    return native.geometry_row(kind, coords, srid, lambda: (to_wkb(kind, coords, srid), lod_geometries(kind, coords, srid)))
 
 
 # ------------------------------------------------------------------------------------ importer
@@ -349,6 +358,7 @@ def import_dxf(
         # transaction — a batch that is about to be freed is not a leak.
         memory.record(imported)
 
+    native.stats = native.Stats()
     row_index = 0
     for mapped in map_entities(source, report, with_attributes=with_attributes, text=decoder):
         seen = report.total
@@ -373,6 +383,10 @@ def import_dxf(
 
     flush()
     seen = report.total
+    gs = native.stats
+    log.info("geometry (WKB, LODs) for %s rows: %.1f s (%s)", f"{gs.rows:,}", gs.seconds, gs.engine())
+    if gs.mismatches:
+        log.warning("Rust geometry differed from Python on %s rows (Python's result was stored)", f"{gs.mismatches:,}")
 
     # Runs here rather than in the caller so the invariant "everything stored is valid geometry"
     # holds for every import path, including the tests that call this directly.
@@ -421,8 +435,7 @@ def _copy_batch(
     with cur.copy(f"COPY elements ({columns}) FROM STDIN") as copy:
         for row in batch:
             mapped = row.entity
-            geom = to_wkb(mapped.kind, mapped.coords, srid)
-            lods = lod_geometries(mapped.kind, mapped.coords, srid)
+            geom, lods = geometry_row(mapped.kind, mapped.coords, srid)
 
             # An instance's footprint is its transformed block extent, not the single insertion
             # point its geometry holds. Using the point would rank every instance as zero-sized and

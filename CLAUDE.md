@@ -79,6 +79,7 @@ Each app and package has a short `README.md` with its module map.
 | Drawing tools, Line tool, sketch style | line-tool, drawing-style | `web/src/map/rules/{lineChain,sketchGeometry}.ts`, `web/src/map/engine/clickTools.ts` (Line, Arc), `web/src/map/sketchStyle.ts`, `web/src/map/engine.ts` (Draw) | `web/test/map/rules` |
 | Texts | text | `store-contract/src/text.ts`, `web/src/map/rules/textRules.ts`, `web/src/map/engine/texts.ts`, `web/src/components/TextPlacer.tsx`, `workers/text.py`, migration 010 | `store-contract/test/text.test.ts`, `workers/tests/test_text.py`, `e2e/text.spec.ts` |
 | Blocks | block-management | `routes/blocks.ts`, `web/src/map/rules/blockDraw.ts`, `web/src/map/engine/workingCopy.ts`, `web/src/shell/BlocksPanel.tsx`, `workers/blocks.py`, `workers/entities/blocks.py`, migration 011 | `workers/tests/test_block*.py`, `web/test/map/rules/blockDraw.test.ts`, `e2e/blocks.spec.ts` |
+| Import geometry in Rust (WKB, LODs, arcs) | import-into-project §5.3 | `workers/rust/geom/src/lib.rs`, `workers/native.py`, `workers/importer.py` (`geometry_row`), `workers/entities/geometry.py` | `workers/tests/test_native.py`, `workers/tests/test_simplify_parity.py` |
 | DXF import | import-into-project | `routes/imports.ts`, `workers/{analyse,importer,project_import,reproject}.py`, `workers/entities/`, `web/src/shell/import/{ImportDialog,importParts,ImportsPanel}.tsx`, `web/src/data/upload.ts` | `workers/tests`, `e2e/import.spec.ts` |
 | CSV/TXT point import | import-into-project §8 | `workers/csv_import/`, `web/src/import/csv.ts`, `web/src/shell/import/CsvImportWizard.tsx` (+ `csv/` steps), `api/src/csvOptions.ts` | shared cases in `store-contract/test-data/csv_cases.json`, `web/test/import/csv.test.ts`, `workers/tests/test_csv_import.py` |
 | Properties, attributes | access-control (attributes), text, block-management §6 | `web/src/components/PropertiesPanel.tsx`, `routes/objects.ts` (metadata, commit) | `apps/api/test` |
@@ -125,6 +126,9 @@ The `Makefile` has the same targets for Linux/macOS.
 - The Rust cell module (`apps/web/wasm/cellprep`) and its JavaScript twin
   (`apps/web/src/data/cellPrep/prepareJs.ts`) write the same bytes: change both or neither, then
   `.\wcad.ps1 build-wasm` and the unit tests.
+- The workers' Rust geometry module (`apps/workers/rust/geom`) mirrors `to_wkb`, `lod_geometries`,
+  `bounds`, `simplify`, `tessellate_arc` (and Python's `math.hypot`) bit for bit: change both or
+  neither; `tests/test_native.py` runs in the workers container.
 - Keep non-DOM logic in pure modules with unit tests; cover interaction with Playwright specs in
   `apps/web/e2e`.
 - Never report an unmeasured budget as passing.

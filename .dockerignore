@@ -7,3 +7,4 @@ fixtures
 *.md
 
 .pnpm-store
+**/target

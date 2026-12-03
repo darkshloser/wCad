@@ -197,6 +197,11 @@ tiles, working copy), `system-architecture.md` (containers, flows).
   - extent recomputed, with a grid-change signal when it changed;
   - the report written to `imports`.
 - **Already in place:** resume after a worker crash (checkpoints), and one import per project at a time (a claim check in the queue).
+- **Geometry helpers in Rust (2026-12-02):** the per-row work of the import — the binary geometry (EWKB), the three simplified versions (`geom_lod1..3`, Douglas–Peucker), bounds and arc/circle tessellation — runs in the Rust module `wcad_geom` (`apps/workers/rust/geom`, built into the workers image).
+  - The Python functions stay the reference. Before first use the worker checks the module against them on fixed cases, bit for bit; on any difference, error or a missing module it uses Python for the whole run and logs why. What is stored is therefore identical either way (guardrail G2).
+  - `WCAD_RUST_GEOMETRY`: `auto` (default), `off` (always Python), `check` (store Python's result, also run Rust on every row and report differences — to prove parity on a real file).
+  - The import log reports the time spent in these helpers and which engine ran: `geometry (WKB, LODs) for N rows: X s (rust|python)`.
+  - The DXF reading itself (ezdxf), reprojection (PROJ) and the validity check (PostGIS) are unchanged.
 
 ### 5.4 Web client
 - **New modules:**

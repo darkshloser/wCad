@@ -5,7 +5,7 @@ decisions or open items, and add a dated entry to [changelog.md](changelog.md) (
 there, not here). Where a feature's code, spec and tests are: the "Where to find X" table in
 [CLAUDE.md](../CLAUDE.md).
 
-Last updated: 2026-12-01 (no-tiles experiment accepted: performance spec §6, Z1–Z6).
+Last updated: 2026-12-02 (import geometry helpers in Rust, import spec §5.3).
 
 ## Phases (docs/IMPLEMENTATION-PLAN.md)
 
@@ -28,6 +28,9 @@ Last updated: 2026-12-01 (no-tiles experiment accepted: performance spec §6, Z1
   (unused) or are removed.
 - Pans and zooms at 1M objects (Z4 "not solved"): OpenLayers rebuilds all buffers after each
   move. Options: rebuild only on large zoom changes, or free the old buffers first. Measure first.
+- Further Rust candidates after measuring the import (2026-12-02 review): the DXF quick scan, block
+  references in the browser's cell module, CSV validation. Replacing ezdxf, the validity check
+  or PROJ was judged too risky or without gain.
 - Fix for the import upload's `MaxListenersExceededWarning` (`routes/imports.ts`), proposed
   2026-11-29.
 - Next block-management phase: 2 (references: ATTRIB editing, find/select similar, search), 3
@@ -66,6 +69,10 @@ Last updated: 2026-12-01 (no-tiles experiment accepted: performance spec §6, Z1
 - Speed and memory numbers for the editable copy at 1M objects (console lines `[wcad] cell …`,
   `[wcad] drew …`, `[api] cell …`): the product owner reported "worked flawlessly" on 2026-12-01
   without figures. Import timings from the worker log are in the changelog.
+- The workers' Rust geometry module (2026-12-02): built in the workers image on the product
+  owner's stack and its self-check is identical to Python (Python 3.12, incl. `math.hypot`).
+  Still to run: `.\wcad.ps1 test-workers` (`test_native.py` parity tests), and the 1M import
+  with the default vs `WCAD_RUST_GEOMETRY=off` (log line `geometry (WKB, LODs) …`).
 - Upload sizing and the Register-page autofill fix in the user's Brave.
 - The DXF text-encoding rule (import spec §2.9) against a real Cyrillic drawing. (Worker suites
   pass on the stack in `wcad_test`: 236 passed, 2026-11-29.)

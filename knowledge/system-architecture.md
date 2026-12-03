@@ -1,6 +1,6 @@
 # wCAD — system architecture (as built)
 
-Status: **living document, last updated 2026-12-01.** It describes what is actually running today:
+Status: **living document, last updated 2026-12-02.** It describes what is actually running today:
 containers, ports, data stores, request flows and configuration. The design rationale (principles
 P1–P6, guardrails G1–G4, budgets) stays in
 [docs/CAD-GIS-Web-App-Architecture.md](../docs/CAD-GIS-Web-App-Architecture.md); this file is the
@@ -64,7 +64,7 @@ sign-in and sign-out pages, which are page navigations, not fetches. See §4 for
 | `web` | `docker/web.Dockerfile` target `dev` | 5173 | `web:5173` | Vite dev server for `apps/web`; **reverse proxy** for `/api`, `/tile-service`, `/idp` | — |
 | `api` | `docker/api.Dockerfile` target `dev` | 3000 | `api:3000` | API: registration, projects, members, objects, GDPR (`apps/api`). Runs `pnpm --filter @wcad/api start` with `restart: unless-stopped`: a crash restarts it (performance spec Z6) | postgis, valkey |
 | `tiles` | `docker/tiles.Dockerfile` target `dev` | 3001 | `tiles:3001` | Vector tile (MVT) service, private: token + project permission (`apps/tiles`) | postgis, valkey |
-| `workers` | `docker/workers.Dockerfile` target `dev` | — | — | Python import workers: PostgreSQL job queue, streaming DXF import, migrations (`apps/workers`) | postgis, valkey |
+| `workers` | `docker/workers.Dockerfile` target `dev` | — | — | Python import workers: PostgreSQL job queue, streaming DXF import, migrations (`apps/workers`). The image also holds the Rust geometry module `wcad_geom`, built in the Dockerfile's `geom` stage (Rust toolchain copied from `rust:1-slim-bookworm`, wheel by maturin) | postgis, valkey |
 | `test` *(profile `tools`)* | `docker/node.Dockerfile` | — | — | One-shot unit / integration tests; mounts the Docker socket for Testcontainers | postgis |
 | `e2e` *(profile `tools`)* | `mcr.microsoft.com/playwright:v1.48.2-jammy` | — | — | Playwright against the running stack; `tools/e2e/forward.mjs` forwards localhost ports to the services | web, api, tiles, keycloak |
 
@@ -243,6 +243,7 @@ Configured in `apps/web/vite.config.ts` (targets from `API_PROXY_TARGET`, `TILES
    - with `import_id` set;
    - layers merged by name;
    - transformed with PROJ when the CRS differs;
+   - each row's binary geometry, LODs and bounds built by the Rust module when it passed its check, else by Python (same bytes);
    - checking `cancel_requested` after every batch.
 5. **Finish:**
    - one bulk change in the change log;
@@ -293,6 +294,7 @@ Defaults are in `docker-compose.yml`; overrides go in `.env` (see `.env.example`
 | `API_PROXY_TARGET`, `TILES_PROXY_TARGET`, `IDP_PROXY_TARGET` | web (dev server) | Where the proxy forwards |
 | `VALKEY_URL`, `TILE_CACHE_PATH`, `OBJECT_STORE_PATH` | api, tiles, workers | Caches and file storage; the API keeps built cells in Valkey (in memory when unset) |
 | `PROJECT_SRID` | tiles, workers | Default SRID (32635) |
+| `WCAD_RUST_GEOMETRY` | workers | Import geometry helpers: `auto` (Rust when installed and identical to Python; default), `off`, `check` (import spec §5.3). Not set in compose |
 | `TILES_URL`, `WEB_URL` | workers | Tile refresh call; links |
 
 Keycloak realm (`docker/keycloak/realm/wcad-realm.json`):
